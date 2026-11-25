@@ -71,6 +71,13 @@ export function mapCodexAuthContextErrorToResponse(
   error: unknown,
   options: CodexAuthContextErrorResponseOptions,
 ): Response | undefined {
+  // The main-account refresh raises these directly out of `resolveResponsesCodexAuth`'s
+  // primary materialization path, where nothing wraps them in a `CodexAuthContextError`.
+  // Unmapped, they escaped every handler and Bun answered with its HTML error page — a
+  // 500 that told the client nothing and that no retry policy could classify.
+  if (error instanceof MainAccountTokenRefreshError || error instanceof MainAuthJsonChangedDuringRefreshError) {
+    return nativeMainRefreshFailureResponse(error);
+  }
   if (error instanceof CodexAccountCooldownError) {
     return cooldownErrorResponse(error, options.now, options.accountSelector);
   }

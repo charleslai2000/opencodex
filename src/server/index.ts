@@ -78,7 +78,7 @@ import {
   MIN_CONFIGURABLE_INBOUND_BODY_BYTES,
   resolveInboundBodyLimitBytes,
 } from "./request-decompress";
-import { MAIN_CODEX_ACCOUNT_ID } from "../codex/main-account";
+import { MAIN_CODEX_ACCOUNT_ID, MainAccountTokenRefreshError, MainAuthJsonChangedDuringRefreshError } from "../codex/main-account";
 export {
   clearThreadAccountMap,
   formatCodexProviderForLog,
@@ -88,6 +88,7 @@ import { resolveGuiFilePath, rootFallbackPayload, serveGuiFile, serveSessionBoot
 export { resolveGuiFilePath, rootFallbackPayload } from "./gui-static";
 export { resolveAdapter } from "./adapter-resolve";
 import { formatErrorResponse, type ResponsesTerminalStatus } from "../bridge";
+import { mapCodexAuthContextErrorToResponse, nativeMainRefreshFailureResponse } from "./responses/codex-auth-error";
 import {
   drainAndShutdown,
   getActiveTurnCount,
@@ -525,7 +526,22 @@ export function startServer(port?: number, deps: StartServerDeps = {}): Server<W
     } catch (error) {
       releaseWorkflow();
       lease.release();
-      throw error;
+      // A data-plane turn is the last frame that can still answer with JSON. Anything that
+      // reaches here already escaped its handler, so the alternative to a mapped response is
+      // Bun's HTML error page — a body no client can classify and no retry policy can read.
+      // Credential failures keep their own 401/503 contract; everything else becomes a
+      // structured 500 that names nothing internal.
+      const mapped = mapCodexAuthContextErrorToResponse(error, { now: Date.now() })
+        ?? (error instanceof MainAccountTokenRefreshError || error instanceof MainAuthJsonChangedDuringRefreshError
+          ? nativeMainRefreshFailureResponse(error)
+          : undefined);
+      if (mapped) return withCors(mapped, req, policy);
+      console.error(`[opencodex] unhandled request error: ${error instanceof Error ? error.message : String(error)}`);
+      return withCors(
+        formatErrorResponse(500, "server_error", "OpenCodex failed to handle this request; retry it"),
+        req,
+        policy,
+      );
     }
     releaseWorkflow();
     if (!lease.isTransferred()) {

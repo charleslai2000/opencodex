@@ -9,7 +9,10 @@ import {
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { clearAccountNeedsReauth, markAccountNeedsReauth } from "../../src/codex/account-runtime-state";
 import { MAIN_CODEX_ACCOUNT_ID, MainAccountTokenRefreshError } from "../../src/codex/main-account";
-import { nativeMainRefreshFailureResponse } from "../../src/server/responses/codex-auth-error";
+import {
+  mapCodexAuthContextErrorToResponse,
+  nativeMainRefreshFailureResponse,
+} from "../../src/server/responses/codex-auth-error";
 import type { OcxConfig } from "../../src/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
@@ -149,6 +152,25 @@ describe("native main refresh refusal", () => {
     expect(error.code).toBe("server_is_overloaded");
     // Load-bearing: the substring, not the phrasing, is what reclassifies the body.
     expect(error.message.toLowerCase()).not.toContain("authentication");
+  });
+
+  // The main-account refresh raises `MainAccountTokenRefreshError` directly from the primary
+  // materialization path, not wrapped in a `CodexAuthContextError`. Before this mapping existed,
+  // `mapCodexAuthContextErrorToResponse` returned undefined for it, `resolveResponsesCodexAuth`
+  // rethrew, and Bun answered /v1/chat/completions with its HTML error page. Every mapper check
+  // below therefore pins the JSON contract, not just the status.
+  test("the shared auth mapper covers a raw main-account refresh failure", async () => {
+    const response = mapCodexAuthContextErrorToResponse(new MainAccountTokenRefreshError("transient"), { now: Date.now() });
+    expect(response).toBeInstanceOf(Response);
+    expect(response!.status).toBe(503);
+    expect(response!.headers.get("content-type")).toContain("application/json");
+    expect(response!.headers.get("Retry-After")).toBe("1");
+  });
+
+  test("the shared auth mapper keeps a terminal main-account failure a 401", async () => {
+    const response = mapCodexAuthContextErrorToResponse(new MainAccountTokenRefreshError("reauth"), { now: Date.now() });
+    expect(response!.status).toBe(401);
+    expect(((await response!.json()) as { error: { type: string } }).error.type).toBe("authentication_error");
   });
 
   test("a terminal reauth failure still refuses with 401 rather than a retry promise", async () => {

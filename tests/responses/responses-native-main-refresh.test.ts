@@ -110,6 +110,72 @@ function install401ThenRefreshHarness(): { sends: string[]; refreshes: string[] 
   return { sends, refreshes };
 }
 
+function expiredAccessToken(): string {
+  const payload = Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) - 3600 })).toString("base64url");
+  return `header.${payload}.signature`;
+}
+
+// The rotation this pins: the deployment's `auth.json` was a copy of another install's file, so a
+// refresh spent by that install left the stored grant dead. The endpoint answers 401 with an
+// `error` OBJECT (`refresh_token_reused`), which the old classification read as transient — an
+// endless 503 retry loop — and which `mapCodexAuthContextErrorToResponse` did not map at all, so
+// the refusal escaped as Bun's HTML error page. Both halves are asserted here.
+function installReusedGrantHarness(): { refreshes: string[] } {
+  const refreshes: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.hostname === "auth.openai.com") {
+      refreshes.push(new URLSearchParams(String(init?.body)).get("refresh_token") ?? "");
+      return Response.json({
+        error: {
+          message: "Your refresh token has already been used to generate a new access token. Please try signing in again.",
+          type: "invalid_request_error",
+          param: "None",
+          code: "refresh_token_reused",
+        },
+      }, { status: 401 });
+    }
+    return Response.json({ rate_limit: { primary_window: { used_percent: 10 } } });
+  }) as typeof fetch;
+  return { refreshes };
+}
+
+describe("native main refresh_token_reused", () => {
+  beforeEach(() => {
+    writeFileSync(join(home, "auth.json"), JSON.stringify({
+      auth_mode: "chatgpt",
+      tokens: {
+        access_token: expiredAccessToken(),
+        refresh_token: "spent-grant",
+        account_id: "account-main",
+      },
+    }));
+  });
+
+  test("a spent refresh grant is classified as terminal reauth, not transient", async () => {
+    const harness = installReusedGrantHarness();
+    await expect(getValidMainAccountToken()).rejects.toMatchObject({
+      name: "MainAccountTokenRefreshError",
+      reason: "reauth",
+    });
+    expect(harness.refreshes).toEqual(["spent-grant"]);
+  });
+
+  test("the refusal reaches the client as a 401 JSON body instead of the HTML error page", async () => {
+    installReusedGrantHarness();
+    const response = await handleResponses(
+      request("/v1/responses"),
+      config(),
+      { model: "", provider: "" } as RequestLogContext,
+    );
+    expect(response.status).toBe(401);
+    expect(response.headers.get("content-type") ?? "").toContain("application/json");
+    const body = await response.text();
+    expect(body).not.toContain("<!doctype html>");
+    expect(JSON.parse(body).error.type).toBe("authentication_error");
+  });
+});
+
 describe("native main 401 refresh and replay", () => {
   test.each(["/v1/responses", "/v1/responses/compact"] as const)(
     "%s strips caller account identity when a bearer key selects stored Direct",

@@ -224,8 +224,26 @@ export class ChatGPTOAuthFlow extends OAuthCallbackFlow {
 function safeErrorDescription(resp: Response): Promise<string> {
   return resp.text().catch(() => "").then(text => {
     try {
-      const parsed = JSON.parse(text) as { error?: string; error_description?: string };
-      return [parsed.error, parsed.error_description].filter(Boolean).join(": ") || `HTTP ${resp.status}`;
+      const parsed = JSON.parse(text) as { error?: unknown; error_description?: unknown };
+      const parts: string[] = [];
+      // The authorization server reports failures as `{"error": {...}}` with the machine code
+      // nested inside — `refresh_token_reused` arrives that way. Stringifying that object as
+      // `[object Object]` erased the only part of the body any caller can act on: the refresh
+      // classifier decides reauth vs transient from this string, so a spent grant read as a
+      // transient fault and the client retried a dead credential forever.
+      const error = parsed.error;
+      if (typeof error === "string" && error) parts.push(error);
+      else if (error && typeof error === "object") {
+        const fields = error as { code?: unknown; type?: unknown; message?: unknown };
+        for (const value of [fields.code, fields.type, fields.message]) {
+          if (typeof value === "string" && value) parts.push(value);
+        }
+      }
+      if (typeof parsed.error_description === "string" && parsed.error_description) {
+        parts.push(parsed.error_description);
+      }
+      // Bounded: this string reaches logs and error classification, never the response body.
+      return parts.join(": ").slice(0, 300) || `HTTP ${resp.status}`;
     } catch { return `HTTP ${resp.status}`; }
   });
 }

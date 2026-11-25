@@ -399,7 +399,15 @@ async function resolveMainAccountToken(
           refreshed = await refresh(locked.refreshToken, { signal });
         } catch (cause) {
           const message = cause instanceof Error ? cause.message.toLowerCase() : "";
-          const reason = /invalid_grant|invalidated|revoked|expired/.test(message)
+          // A refresh token can be spent without being expired: the authorization server
+          // rotates the grant, and anyone else holding the same copied `auth.json` who spends
+          // it first makes every later attempt fail with `refresh_token_reused` ("has already
+          // been used to generate a new access token"). That grant cannot be retried back to
+          // life — only a new sign-in can — so it is a terminal `reauth`, not a transient
+          // fault. Classified as transient it produced an unbounded 503 retry loop while the
+          // client was told the proxy was merely busy.
+          const reason = /invalid_grant|invalidated|revoked|expired|already been used|refresh_token_reused/
+            .test(message)
             ? "reauth" as const
             : "transient" as const;
           throw new MainAccountTokenRefreshError(reason, { cause });
