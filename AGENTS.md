@@ -43,6 +43,7 @@ Bun-native TypeScript with no separate server compile step.
   release authority.
 - `devlog/` — planning and investigation notes, tracked in this repository. See
   "The `devlog` directory" below for what may and may not go there.
+- `.pi/control` — goal, task and working frontier documents.
 
 Read the nearest nested `AGENTS.md` before changing files in a scoped
 directory (`src/`, `gui/`, `docs-site/`, `scripts/`, `.github/`).
