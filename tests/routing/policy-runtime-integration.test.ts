@@ -6,18 +6,27 @@ import { loadConfig, saveConfig } from "../../src/config";
 import { handleChatCompletions } from "../../src/server/chat-completions";
 import { contextPrincipalIdOf, resolveApiAuth } from "../../src/server/auth-cors";
 import { sessionLaneIdFromRequest } from "../../src/server/request-log-conversation";
+import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import type { RequestLogContext } from "../../src/server/request-log";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import { createRoutingRuntime, installRoutingRuntimeForConfig } from "../../src/routing/runtime-snapshot";
 import { clearPolicyAffinity, orderedAffinityKey, lookupOrderedAffinity, policyAffinityKey, lookupPolicyAffinity } from "../../src/routing/session-affinity";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { createServerTracker } from "../helpers/leftover-servers";
 
 let home = "";
 let oldHome: string | undefined;
 const servers = createServerTracker();
+const spendReleases: Array<() => void> = [];
 beforeEach(() => { oldHome = process.env.OPENCODEX_HOME; home = mkdtempSync(join(tmpdir(), "ocx-policy-runtime-")); process.env.OPENCODEX_HOME = home; clearPolicyAffinity(); });
-afterEach(async () => { await servers.stopLeftoverServers(); clearPolicyAffinity(); if (oldHome === undefined) delete process.env.OPENCODEX_HOME; else process.env.OPENCODEX_HOME = oldHome; if (home) removeTreeWithRetry(home); });
+afterEach(async () => {
+  await servers.stopLeftoverServers();
+  for (const release of spendReleases.splice(0).reverse()) release();
+  clearPolicyAffinity();
+  if (oldHome === undefined) delete process.env.OPENCODEX_HOME; else process.env.OPENCODEX_HOME = oldHome;
+  if (home) removeTreeWithRetry(home);
+});
 
 function config(baseUrl: string): OcxConfig {
   const provider = (model: string): OcxProviderConfig => ({ adapter: "openai-chat", baseUrl, apiKey: "test", allowPrivateNetwork: true, models: [model], modelReasoningEfforts: { [model]: ["low", "medium", "high", "xhigh"] }, modelReasoningEffortMap: { [model]: { low: "low", medium: "medium", high: "high", xhigh: "xhigh" } }, modelCapabilities: { [model]: { supportsReasoningEffort: true } } });
@@ -47,7 +56,7 @@ const openRouterAccountPresetWireModel = "@preset/lstack-ling-3-0-flash";
 const originalFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = originalFetch; });
 
-type Wire = { url: string; model: string; reasoning_effort?: string; reasoning?: { effort?: string } };
+type Wire = { url: string; model: string; stream?: boolean; reasoning_effort?: string; reasoning?: { effort?: string } };
 function chatSuccess(model: string) {
   const chunk = { id: "chatcmpl-fixture", object: "chat.completion.chunk", created: 1, model };
   return new Response([
@@ -71,62 +80,112 @@ function pendingChatStream(model: string, signal: AbortSignal): Response {
   return new Response(body, { headers: { "content-type": "text/event-stream" } });
 }
 
-function presetFixture(reply: (call: Wire, index: number, signal: AbortSignal) => Response | Promise<Response>) {
+function responsesSuccess(model: string, stream = false): Response {
+  const response = {
+    id: "resp-fixture", object: "response", created_at: 1, model, status: "completed",
+    output: [{ type: "message", id: "msg-fixture", role: "assistant", content: [{ type: "output_text", text: "ok", annotations: [] }] }],
+    usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+  };
+  if (!stream) return Response.json(response);
+  const events = [
+    { type: "response.created", response: { id: response.id, object: "response", created_at: 1, model, status: "in_progress", output: [] } },
+    { type: "response.output_text.delta", item_id: "msg-fixture", output_index: 0, content_index: 0, delta: "ok" },
+    { type: "response.output_text.done", item_id: "msg-fixture", output_index: 0, content_index: 0, text: "ok" },
+    { type: "response.completed", response },
+  ];
+  return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
+    headers: { "content-type": "text/event-stream" },
+  });
+}
+
+function successfulWire(call: Wire): Response {
+  return call.url.includes("/responses") || call.model.startsWith("gpt-")
+    ? responsesSuccess(call.model, call.stream === true) : chatSuccess(call.model);
+}
+
+type RequestOptions = { session?: string; signal?: AbortSignal; stream?: boolean };
+function handlerFixture(cfg: OcxConfig, reply: (call: Wire, index: number, signal: AbortSignal) => Response | Promise<Response>) {
   // Invoke the authenticated Handler in process. No listener and no network fallback.
+  // Direct execution skips startServer, so acquire the same spend-ledger ownership it takes.
+  spendReleases.push(acquireOwnedSpendHome());
   globalThis.fetch = (async () => { throw new Error("Unexpected network request"); }) as typeof fetch;
   const calls: Wire[] = [];
   const executor = (async (input, init) => {
     const req = new Request(input, init);
-    const { model, reasoning_effort, reasoning } = await req.json() as Wire;
-    const call = { url: req.url, model, reasoning_effort, reasoning };
+    const { model, stream, reasoning_effort, reasoning } = await req.json() as Wire;
+    const call = { url: req.url, model, stream, reasoning_effort, reasoning };
     calls.push(call);
     return reply(call, calls.length, req.signal);
   }) as typeof fetch;
-  const cfg: OcxConfig = {
-    hostname: "fixture.invalid", port: 0, defaultProvider: "openai", routingPreset: "openai",
-    apiKeys: [{ id: "fixture", name: "fixture", key: "fixture-client", createdAt: new Date().toISOString() }],
-    providers: {
-      openai: { adapter: "openai-responses", authMode: "forward", baseUrl: "https://chatgpt.com/backend-api/codex", models: ["gpt-6-luna", "gpt-6.1-sol"] },
-      openrouter: { adapter: "openai-chat", baseUrl: "https://openrouter.ai/api/v1", apiKey: "fixture-router" },
-      deepseek: { adapter: "openai-chat", baseUrl: "https://api.deepseek.com", apiKey: "fixture-deepseek", models: ["deepseek-flash"] },
-    },
-  };
   for (const provider of Object.values(cfg.providers)) provider.fetch = executor;
   installRoutingRuntimeForConfig(cfg, createRoutingRuntime(cfg));
-  const headers = new Headers({ "content-type": "application/json", "session-id": "preset-session", "x-opencodex-api-key": "fixture-client" });
-  const request = (model: string, effort: string, signal?: AbortSignal, stream = false) => new Request("http://localhost/v1/chat/completions", {
-    method: "POST", headers, body: JSON.stringify({ model, reasoning_effort: effort, stream, messages: [{ role: "user", content: "hi" }] }), signal,
+  const requestHeaders = (session: string) => new Headers({
+    "content-type": "application/json", "session-id": session,
+    "x-opencodex-api-key": "fixture-client", authorization: "Bearer fixture-caller",
+  });
+  const request = (model: string, effort: string, options: RequestOptions = {}) => new Request("http://localhost/v1/chat/completions", {
+    method: "POST", headers: requestHeaders(options.session ?? "preset-session"),
+    body: JSON.stringify({ model, reasoning_effort: effort, stream: options.stream ?? false, messages: [{ role: "user", content: "hi" }] }),
+    signal: options.signal,
   });
   const admission = resolveApiAuth(request("bot", "medium"), cfg);
-  if (!admission || !contextPrincipalIdOf(admission)) throw new Error("Missing authenticated test principal");
-  const key = (effort: string) => orderedAffinityKey(contextPrincipalIdOf(admission), "bot", effort, sessionLaneIdFromRequest(headers))!;
-  async function start(model = "bot", effort = "medium", signal?: AbortSignal, stream = false) {
+  const principal = contextPrincipalIdOf(admission ?? undefined);
+  if (!admission || !principal) throw new Error("Missing authenticated test principal");
+  const key = (effort: string, profile = "bot", session = "preset-session") => orderedAffinityKey(
+    principal, profile, effort, sessionLaneIdFromRequest(requestHeaders(session)))!;
+  async function start(model = "bot", effort = "medium", options: RequestOptions = {}) {
     const log: RequestLogContext = { model: "", provider: "" };
-    const response = await handleChatCompletions(request(model, effort, signal, stream), cfg, log, {
-      requestId: crypto.randomUUID(), start: Date.now(), admission: admission!,
+    const response = await handleChatCompletions(request(model, effort, options), cfg, log, {
+      requestId: crypto.randomUUID(), start: Date.now(), admission,
     });
     return { response, log };
   }
-  async function send(model = "bot", effort = "medium") {
-    const { response, log } = await start(model, effort);
+  async function send(model = "bot", effort = "medium", options: RequestOptions = {}) {
+    const { response, log } = await start(model, effort, options);
     const body = await response.text();
-    const { errorCode, terminalSource, attempts, routeDecision } = log;
-    expect(response.status, JSON.stringify({ body, errorCode, terminalSource, attempts, routeDecision, calls })).toBe(200);
+    const { errorCode, terminalSource, attempts, routeDecision, upstreamError, localTerminalReason } = log;
+    expect(response.status, JSON.stringify({ body, errorCode, terminalSource, attempts, routeDecision, upstreamError, localTerminalReason, calls })).toBe(200);
     expect(JSON.parse(body).choices[0].message.content).toBe("ok");
     return log;
   }
-  return { calls, send, start, key };
+  return { calls, send, start, key, principal, cfg };
+}
+
+function presetConfig(name: OcxConfig["routingPreset"]): OcxConfig {
+  const providers: OcxConfig["providers"] = {
+    openai: { adapter: "openai-responses", authMode: "forward", codexAccountMode: "pool", baseUrl: "https://chatgpt.com/backend-api/codex", models: ["gpt-6-luna", "gpt-6.1-sol"] },
+    openrouter: { adapter: "openai-chat", baseUrl: "https://openrouter.ai/api/v1", apiKey: "fixture-router" },
+    deepseek: { adapter: "openai-chat", baseUrl: "https://api.deepseek.com", apiKey: "fixture-deepseek", models: ["deepseek-flash"] },
+  };
+  if (name === "openai-api") providers["openai-apikey"] = {
+    adapter: "openai-responses", baseUrl: "https://api.openai.com/v1", apiKey: "fixture-openai", models: ["gpt-6-luna", "gpt-6.1-sol"],
+  };
+  return {
+    hostname: "fixture.invalid", port: 0, defaultProvider: "openai", routingPreset: name,
+    apiKeys: [{ id: "fixture", name: "fixture", key: "fixture-client", createdAt: new Date().toISOString() }],
+    codexAccounts: [{ id: "pool-a", email: "pool@example.test", isMain: false, chatgptAccountId: "fixture-account" }],
+    activeCodexAccountId: "pool-a", providers,
+  };
+}
+
+function presetFixture(name: NonNullable<OcxConfig["routingPreset"]>,
+  reply: (call: Wire, index: number, signal: AbortSignal) => Response | Promise<Response>) {
+  saveCodexAccountCredential("pool-a", {
+    accessToken: "fixture-pool-access", refreshToken: "fixture-pool-refresh",
+    expiresAt: Date.now() + 3_600_000, chatgptAccountId: "fixture-account",
+  });
+  return handlerFixture(presetConfig(name), reply);
 }
 
 describe("Policy runtime real Handler integration", () => {
   test("OpenAI preset bot/medium falls back from OpenRouter to DeepSeek and stays sticky", async () => {
-    const { calls, send, key } = presetFixture((call, index) => index === 1
+    const { calls, send, key } = presetFixture("openai", (call, index) => index === 1
       ? Response.json({ error: { type: "server_error", code: "service_unavailable", message: "temporarily unavailable" } }, { status: 503 })
       : chatSuccess(call.model));
     const first = await send();
     expect(first.attempts?.map(a => [a.provider, a.status, a.sendCount])).toEqual([["openrouter", 503, 1], ["deepseek", 200, 1]]);
-    const deepSeek = { url: deepSeekUrl, model: "deepseek-flash", reasoning_effort: "high" };
-    expect(calls).toEqual([{ url: openRouterUrl, model: openRouterAccountPresetWireModel, reasoning_effort: "medium" }, deepSeek]);
+    const deepSeek = { url: deepSeekUrl, model: "deepseek-flash", stream: true, reasoning_effort: "high" };
+    expect(calls).toEqual([{ url: openRouterUrl, model: openRouterAccountPresetWireModel, stream: true, reasoning_effort: "medium" }, deepSeek]);
     expect(lookupOrderedAffinity(key("medium"))).toMatchObject({ provider: "deepseek", model: "deepseek-flash", upstreamEffort: "high", stepIndex: 1 });
     expect(lookupOrderedAffinity(key("high"))).toBeUndefined();
     const hit = await send();
@@ -134,8 +193,44 @@ describe("Policy runtime real Handler integration", () => {
     expect(calls.slice(2)).toEqual([deepSeek]);
     expect(calls).toHaveLength(3);
   });
+  test("deepseek preset maps every logical model and effort through its routed transport", async () => {
+    const { calls, send } = presetFixture("deepseek", call => successfulWire(call));
+    const expected: Record<string, Record<string, [string, string, string]>> = {
+      lead: { low: ["deepseek", "deepseek-flash", "low"], medium: ["deepseek", "deepseek-flash", "high"], high: ["deepseek", "deepseek-flash", "max"] },
+      bot: { low: ["openrouter", openRouterAccountPresetWireModel, "low"], medium: ["openrouter", openRouterAccountPresetWireModel, "medium"], high: ["openrouter", openRouterAccountPresetWireModel, "high"] },
+      worker: { low: ["deepseek", "deepseek-flash", "low"], medium: ["deepseek", "deepseek-flash", "low"], high: ["deepseek", "deepseek-flash", "high"] },
+      expert: { low: ["deepseek", "deepseek-flash", "high"], medium: ["deepseek", "deepseek-flash", "high"], high: ["deepseek", "deepseek-flash", "high"] },
+    };
+    for (const [logical, cells] of Object.entries(expected)) for (const [effort, [provider, model, wireEffort]] of Object.entries(cells)) {
+      const before = calls.length;
+      await send(logical, effort, { session: `deepseek-${logical}-${effort}` });
+      expect(calls.slice(before), `${logical}/${effort}`).toEqual([{
+        url: provider === "deepseek" ? deepSeekUrl : openRouterUrl, model, stream: true, reasoning_effort: wireEffort, reasoning: undefined,
+      }]);
+    }
+  });
+
+  test.each(["openai", "openai-api"] as const)("%s preset maps lead, worker and expert to real physical models and effort", async name => {
+    const { calls, send } = presetFixture(name, call => successfulWire(call));
+    const provider = name === "openai-api" ? "openai-apikey" : "openai";
+    const url = name === "openai-api" ? "https://api.openai.com/v1/responses" : "https://chatgpt.com/backend-api/codex/responses";
+    const lowExpertEffort = name === "openai-api" ? "xhigh" : "max";
+    const expected: Record<string, Record<string, [string, string]>> = {
+      lead: { low: ["gpt-6-luna", "low"], medium: ["gpt-6-luna", "medium"], high: ["gpt-6-luna", "high"] },
+      worker: { low: ["gpt-6-luna", "low"], medium: ["gpt-6-luna", "medium"], high: ["gpt-6-luna", "high"] },
+      expert: { low: ["gpt-6-luna", lowExpertEffort], medium: ["gpt-6.1-sol", "medium"], high: ["gpt-6.1-sol", "xhigh"] },
+    };
+    for (const [logical, cells] of Object.entries(expected)) for (const [effort, [model, wireEffort]] of Object.entries(cells)) {
+      const before = calls.length;
+      const log = await send(logical, effort, { session: `${name}-${logical}-${effort}` });
+      expect(calls.slice(before), JSON.stringify({ logical, effort, decision: log.routeDecision })).toEqual([{
+        url, model, stream: true, reasoning_effort: undefined, reasoning: { effort: wireEffort, summary: "auto" },
+      }]);
+    }
+  });
+
   test("ordered fallback failure does not establish affinity", async () => {
-    const { calls, start, key } = presetFixture(() => Response.json(
+    const { calls, start, key } = presetFixture("openai", () => Response.json(
       { error: { type: "server_error", code: "service_unavailable", message: "temporarily unavailable" } }, { status: 503 }));
     const { response, log } = await start();
     expect(response.status).toBe(503); await response.text();
@@ -147,11 +242,11 @@ describe("Policy runtime real Handler integration", () => {
   });
 
   test("cancelling a successful fallback stream does not establish affinity", async () => {
-    const { calls, start, key } = presetFixture((call, index, signal) => index === 1
+    const { calls, start, key } = presetFixture("openai", (call, index, signal) => index === 1
       ? Response.json({ error: { type: "server_error", code: "service_unavailable", message: "temporarily unavailable" } }, { status: 503 })
       : pendingChatStream(call.model, signal));
     const controller = new AbortController();
-    const { response } = await start("bot", "medium", controller.signal, true);
+    const { response } = await start("bot", "medium", { signal: controller.signal, stream: true });
     expect(response.status).toBe(200);
     const reader = response.body!.getReader();
     const first = await reader.read();
