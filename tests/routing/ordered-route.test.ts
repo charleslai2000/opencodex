@@ -32,13 +32,12 @@ describe("ordered policy routes", () => {
     expect(routingProfileIssues("worker", { candidates: [{ provider: "a", model: "m1" }], routes: { medium: [{ candidates: [{ provider: "a", model: "m1" }] }] }, alias: "worker" }, cfg)).toContainEqual(expect.objectContaining({ message: "exactly one of candidates or routes must be configured" }));
   });
 
-  test("effort mapping is part of admission evidence, not just dispatch", () => {
+  test("candidate-local ordered effort is dispatch metadata, not fabricated capability evidence", () => {
     const cfg = config({ routes: { medium: [{ candidates: [{ provider: "a", model: "m1", upstreamEffort: "high" }] }] } } as never);
     const profile = getRoutingProfile(cfg, "worker")!;
     const evaluatorConfig = { ...cfg, routingProfiles: { worker: { alias: "worker", candidates: [{ provider: "a", model: "m1" }] } } };
-    const result = evaluatePolicyProfile(evaluatorConfig, "worker", { reasoningEffort: "medium" }, [{ provider: "a", model: "m1", effectiveReasoningEffort: "high", capability: { reasoningEfforts: ["medium"] } }]);
-    expect(result.candidates[0]?.requirements).toContainEqual(expect.objectContaining({ id: "request-reasoning-effort", outcome: "unsatisfied", expected: "high" }));
-    expect(result.candidates[0]?.eligible).toBe(false);
+    const result = evaluatePolicyProfile(evaluatorConfig, "worker", {}, [{ provider: "a", model: "m1", capability: { reasoningEfforts: ["medium"] } }]);
+    expect(result.candidates[0]?.eligible).toBe(true);
     expect(profile.routes?.medium?.[0]?.candidates[0]?.upstreamEffort).toBe("high");
   });
 

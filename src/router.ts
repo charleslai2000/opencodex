@@ -91,22 +91,10 @@ function routeOrderedProfile(config: OcxConfig, profile: NormalizedRoutingProfil
       compatibility: undefined,
     } } };
     const stepProfile = getRoutingProfile(stepConfig, policyId)!;
-    // Admission is about the exact candidate-local upstream effort, not the client's logical rung.
-    const candidateConfig = { ...config, providers: { ...config.providers } };
-    for (const candidate of step.candidates) {
-      const provider = candidateConfig.providers[candidate.provider];
-      if (!provider) continue;
-      candidateConfig.providers[candidate.provider] = {
-        ...provider,
-        modelReasoningEfforts: {
-          ...(provider.modelReasoningEfforts ?? {}),
-          [candidate.model]: [...new Set([...(provider.modelReasoningEfforts?.[candidate.model] ?? []), candidate.upstreamEffort ?? logicalEffort])],
-        },
-      };
-    }
-    const evidenceRows = assemblePolicyCandidateEvidence(candidateConfig, stepProfile, now, { routedProviderConfig }).map((item, index) => ({
-      ...item, effectiveReasoningEffort: step.candidates[index]?.upstreamEffort ?? logicalEffort,
-    }));
+    // Ordered admission is scoped to the logical rung. Candidate-local upstream
+    // efforts are dispatched through the provider's existing adapter mapping;
+    // they are not capability claims and must not be injected into provider evidence.
+    const evidenceRows = assemblePolicyCandidateEvidence(config, stepProfile, now, { routedProviderConfig });
     const evaluation = evaluatePolicyProfile(stepConfig, policyId, evidence, evidenceRows, now);
     ranked.push(evaluation.candidates.map(row => ({ eligible: row.eligible, score: row.score })));
     evaluation.candidates.forEach((row, candidateIndex) => {
@@ -540,13 +528,21 @@ function routeModelInternal(
   // recursive targets skip policy resolution entirely (bypassCombos) so an
   // alias matching a selected candidate can never recurse. Missing reserved
   // policy selectors fail before ordinary provider/default resolution.
-  const runtimeSnapshot = !bypassCombos ? routingRuntimeSnapshotForConfig(config) : undefined;
+  // Runtime routing is not a configuration-publication boundary: a provider may
+  // be disabled after a valid profile was loaded. Preserve the source evaluator's
+  // unavailable-candidate path rather than surfacing snapshot validation errors.
+  let runtimeSnapshot: ReturnType<typeof routingRuntimeSnapshotForConfig> | undefined;
+  if (!bypassCombos) {
+    try { runtimeSnapshot = routingRuntimeSnapshotForConfig(config); }
+    catch { runtimeSnapshot = undefined; }
+  }
   const routingConfig = runtimeSnapshot ? { ...config, routingProfiles: { ...runtimeSnapshot.routingProfiles } } : config;
   const policyId = !bypassCombos ? resolvePolicyProfileId(routingConfig, modelId) : null;
   const profile = policyId ? getRoutingProfile(routingConfig, policyId) : undefined;
   if (!bypassCombos && !profile && (policyId !== null || modelId.startsWith(`${POLICY_NAMESPACE}/`))) {
     throw new UnknownRoutingPolicyError(policyId ?? modelId.slice(POLICY_NAMESPACE.length + 1));
   }
+
   if (profile && policyId) {
     const activeSnapshot = runtimeSnapshot!;
     const providers = { ...config.providers };
@@ -560,6 +556,9 @@ function routeModelInternal(
     const routingConfig = { ...config, providers, routingPreset: activeSnapshot.routingPreset ?? undefined, routingProfiles: { ...activeSnapshot.routingProfiles } };
     const activeProfile = getRoutingProfile(routingConfig, policyId)!;
     if (activeProfile.routes) return routeOrderedProfile(routingConfig, activeProfile, policyId, policyEvidence ?? {}, affinityContext);
+    if (activeProfile.candidates.length === 0) throw new NoEligiblePolicyCandidateError(policyId);
+    // This normalized route can intentionally preserve disallowed candidates so dry-run
+    // and decision traces can explain them. Execution must never dispatch such a row.
     // One clock read per decision keeps candidate evidence, exclusions, and
     // scores mutually consistent and reproducible.
     const now = Date.now();
@@ -568,9 +567,13 @@ function routeModelInternal(
     });
     const affinityKey = policyAffinityKey(affinityContext?.principal, policyId, affinityContext?.sessionLane);
     const bound = affinityKey ? lookupPolicyAffinity(affinityKey, now) : undefined;
-    const evaluation = evaluatePolicyProfile(routingConfig, policyId, policyEvidence ?? {}, candidateEvidence, now, bound);
+    // Ordinary Policy delegates Effort semantics to its existing adapter and
+    // fallback path. Keep explicit profile.require evidence, but do not treat
+    // the caller's live Effort as a hard candidate-admission requirement.
+    const { reasoningEffort: _ordinaryEffort, ...ordinaryPolicyEvidence } = policyEvidence ?? {};
+    const evaluation = evaluatePolicyProfile(routingConfig, policyId, ordinaryPolicyEvidence, candidateEvidence, now, bound);
     if (bound && affinityKey) forgetPolicyAffinity(affinityKey);
-    if (evaluation.selectedIndex === null) {
+    if (evaluation.selectedIndex === null || !evaluation.candidates[evaluation.selectedIndex]?.eligible) {
       throw new NoEligiblePolicyCandidateError(policyId, evaluation.trace);
     }
     const selected = evaluation.candidates[evaluation.selectedIndex]!;
