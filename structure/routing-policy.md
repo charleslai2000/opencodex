@@ -10,6 +10,8 @@ Virtual models are the sole model-identity transition: the ordinary and compact 
 
 The local Batch command reuses `src/router.ts`'s `crossProviderRedirectTarget` eligibility check to refuse provider-qualified redirects that ordinary routing would follow. It does not dispatch or substitute those targets; ignored qualified keys retain the router's same-provider and unavailable-destination behavior.
 
+Ordered routing and config-declared presets share the same profile evaluator. `src/routing/presets.ts` compiles the `lead`, `bot`, `worker` and `expert` logical ids and their effort ladders into concrete provider/model candidates; `src/routing/runtime-snapshot.ts` validates configuration at startup and management publication, then installs one immutable snapshot that requests only consume. Ordered steps admit candidates from real capability, health and quota evidence, apply candidate-local `upstreamEffort` only as dispatch metadata (`effectiveReasoningEffort`), and keep the request's logical Effort for placement, affinity and HRW keys. An explicitly ordered step selects one eligible candidate by HRW and falls back to the next step only after failure; affinity is committed at successful terminal completion to the physical candidate that served, never on failure or client cancellation. Coverage: `tests/routing/ordered-route.test.ts` and `tests/routing/policy-runtime-integration.test.ts`.
+
 Copilot Auto negotiation and renegotiation enforce `deniedModels` on the concrete selected model before inference.
 
 `src/providers/default-aliases.ts` appends to collision buckets, preserving manual, then built-in, then template precedence, reserved names and deterministic collision skips.
