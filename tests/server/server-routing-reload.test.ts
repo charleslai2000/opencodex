@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { startServer } from "../../src/server";
 import { saveConfig } from "../../src/config";
 import { applyRoutingPreset } from "../../src/routing/presets";
+import { buildRoutingRuntimeSnapshot } from "../../src/routing/runtime-snapshot";
 import { createLocalAttestationSecret, createLocalAttestationChallenge, LOCAL_ATTESTATION_CHALLENGE_HEADER } from "../../src/lib/local-management-attestation";
 import { createLocalRoutingReloadCapability, LOCAL_ROUTING_RELOAD_CAPABILITY_HEADER, LOCAL_ROUTING_RELOAD_CONFIG_HASH_HEADER, LOCAL_ROUTING_RELOAD_EXPECTED_PID_HEADER, LOCAL_ROUTING_RELOAD_EXPIRES_AT_HEADER, LOCAL_ROUTING_RELOAD_METHOD, LOCAL_ROUTING_RELOAD_NONCE_HEADER, LOCAL_ROUTING_RELOAD_PATH } from "../../src/lib/local-routing-reload-contract";
 import { writeRuntimePort } from "../../src/config/process-state";
@@ -15,7 +16,10 @@ import type { OcxConfig } from "../../src/types";
 
 function fixture(): OcxConfig {
   return {
-    port: 0, defaultProvider: "openai", apiKeys: [{ key: "test-data-key", id: "fixture", name: "fixture", createdAt: "2026-01-01T00:00:00.000Z" }], combos: {},
+    hostname: "0.0.0.0", port: 0, defaultProvider: "openai", apiKeys: [
+      { key: "test-data-key", id: "fixture", name: "fixture", createdAt: "2026-01-01T00:00:00.000Z" },
+      { key: "deepseek-scoped-key", id: "deepseek-scoped", name: "deepseek-scoped", allowedProviders: ["deepseek"], createdAt: "2026-01-01T00:00:00.000Z" },
+    ], combos: {},
     providers: {
       openai: { adapter: "openai-responses", baseUrl: "https://chatgpt.com/backend-api/codex", models: ["gpt-6-luna", "gpt-5.6-terra", "gpt-6-sol"], authMode: "forward", codexAccountMode: "direct", liveModels: false, contextWindow: 1_000_000, reasoningEfforts: ["low", "medium", "high"], modelReasoningEfforts: { "gpt-6-luna": ["low", "medium", "high"], "gpt-5.6-terra": ["low", "medium", "high"] } },
       openrouter: { adapter: "openai-chat", baseUrl: "https://openrouter.ai/api/v1", apiKey: "fixture", models: ["@preset/lstack-ling-3-0-flash"], liveModels: false },
@@ -24,6 +28,22 @@ function fixture(): OcxConfig {
     clientIntegrations: { codex: false },
   } as OcxConfig;
 }
+
+const expectedLogicalRows = ["lead", "bot", "worker", "expert"].map(id => ({
+  id,
+  object: "model" as const,
+  created: 0,
+  owned_by: "opencodex",
+  reasoning: true,
+  reasoning_efforts: [
+    { value: "low", label: "Low Effort" },
+    { value: "medium", label: "Medium Effort" },
+    { value: "high", label: "High Effort" },
+  ],
+  context_window: 400000,
+  max_output_tokens: 128000,
+  opencodex_logical_efforts: ["low", "medium", "high"],
+}));
 
 describe("routing-only reload staging", () => {
   test("reload adopts one generation with exact PID, rejects invalid candidate without mutation", async () => {
@@ -37,6 +57,15 @@ describe("routing-only reload staging", () => {
       const pid = process.pid;
       writeRuntimePort({ pid, port: server.port, hostname: "127.0.0.1", attestationSecret: secret });
       const before = await (await fetch(`http://127.0.0.1:${server.port}/healthz`)).json() as any;
+      const logicalRows = async (key = "test-data-key") => {
+        const response = await fetch(`http://127.0.0.1:${server.port}/v1/models`, { headers: { authorization: `Bearer ${key}` } });
+        expect(response.status).toBe(200);
+        return ((await response.json()) as { data: Array<Record<string, unknown>> }).data
+          .filter(row => ["lead", "bot", "worker", "expert"].includes(String(row.id)));
+      };
+      expect(await logicalRows()).toEqual(expectedLogicalRows);
+      expect(await logicalRows("deepseek-scoped-key")).toEqual([]);
+      const initialBytes = readFileSync(join(home, "config.json"));
       const deepseek = applyRoutingPreset(structuredClone(cfg), "deepseek");
       saveConfig(deepseek);
       const bytes = readFileSync(join(home, "config.json"));
@@ -77,7 +106,22 @@ describe("routing-only reload staging", () => {
       });
       expect(afterBad.routingPreset).toBe("deepseek");
       expect(afterBad.routingFingerprint).toBe(adopted.routingFingerprint);
-      expect((await (await fetch(`http://127.0.0.1:${server.port}/v1/models`, { headers: { authorization: "Bearer test-data-key" } })).json() as any).data.filter((row: any) => ["lead", "bot", "worker", "expert"].includes(row.id)).length).toBe(4);
+      expect(await logicalRows()).toEqual(expectedLogicalRows);
+      expect((await logicalRows("deepseek-scoped-key")).map(row => row.id)).toEqual(["lead", "worker", "expert"]);
+      writeFileSync(join(home, "config.json"), initialBytes);
+      const initialHash = createHash("sha256").update(initialBytes).digest("hex");
+      const n3 = createLocalAttestationChallenge(); const e3 = Date.now() + 5000;
+      const c3 = createLocalRoutingReloadCapability(secret, n3, LOCAL_ROUTING_RELOAD_METHOD, LOCAL_ROUTING_RELOAD_PATH, pid, server.port, e3, initialHash)!;
+      const rollback = await fetch(`http://127.0.0.1:${server.port}${LOCAL_ROUTING_RELOAD_PATH}`, { method: "POST", headers: {
+        "content-length": "0", [LOCAL_ROUTING_RELOAD_EXPECTED_PID_HEADER]: String(pid), [LOCAL_ROUTING_RELOAD_NONCE_HEADER]: n3,
+        [LOCAL_ROUTING_RELOAD_EXPIRES_AT_HEADER]: String(e3), [LOCAL_ROUTING_RELOAD_CONFIG_HASH_HEADER]: initialHash, [LOCAL_ROUTING_RELOAD_CAPABILITY_HEADER]: c3,
+      } });
+      expect(rollback.status).toBe(200);
+      const rolledBack = await rollback.json() as any;
+      expect(rolledBack.routingPreset).toBe("openai");
+      expect(rolledBack.routingFingerprint).toBe(buildRoutingRuntimeSnapshot(cfg).routingFingerprint);
+      expect(await logicalRows()).toEqual(expectedLogicalRows);
+      expect(await logicalRows("deepseek-scoped-key")).toEqual([]);
       expect((await (await fetch(`http://127.0.0.1:${server.port}/healthz`)).json() as any).pid).toBe(pid);
     } finally {
       await server.stop(true);

@@ -22,7 +22,7 @@ function fixture(): OcxConfig {
     providers: {
       openai: { adapter: "openai-responses", baseUrl: "https://chatgpt.com/backend-api/codex", authMode: "forward", codexAccountMode: "pool", models: ["gpt-6-luna", "gpt-5.6-terra", "gpt-6-sol"], liveModels: false, contextWindow: 1_000_000, reasoningEfforts: ["low", "medium", "high"], modelReasoningEfforts: { "gpt-6-luna": ["low", "medium", "high"], "gpt-5.6-terra": ["low", "medium", "high"] } },
       openrouter: { adapter: "openai-chat", baseUrl: "https://openrouter.ai/api/v1", apiKey: "fixture-key", models: ["@preset/lstack-ling-3-0-flash"], liveModels: false },
-      deepseek: { adapter: "openai-chat", baseUrl: "https://api.deepseek.com", apiKey: "fixture-key", models: ["deepseek-flash"], liveModels: false },
+      deepseek: { adapter: "openai-chat", baseUrl: "https://api.deepseek.com", apiKey: "fixture-deepseek-key", models: ["deepseek-flash", "deepseek-chat"], liveModels: false },
     },
     codexAccounts: [{ id: "main", email: "main@example.test", isMain: true }, { id: "pool-a", email: "pool-a@example.test", isMain: false, chatgptAccountId: "acct-pool-a" }], activeCodexAccountId: "pool-a",
     clientIntegrations: { codex: false },
@@ -38,14 +38,21 @@ describe("routing reload in-flight HTTP Responses E2E", () => {
     const secret = createLocalAttestationSecret();
     const initial = applyRoutingPreset(fixture(), "openai");
     saveConfig(initial);
-    const requests: Array<{ body: any; release: () => void; entered: Promise<void> }> = [];
+    const requests: Array<{ body: any; headers: Headers; release: () => void; entered: Promise<void> }> = [];
+    let failRequestIndex = -1;
     const upstream = createServer(async (req, res) => {
       const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(Buffer.from(chunk));
       const body = JSON.parse(Buffer.concat(chunks).toString());
       let release!: () => void; let entered!: () => void;
       const enteredPromise = new Promise<void>(resolve => { entered = resolve; });
       const gate = new Promise<void>(resolve => { release = resolve; });
-      requests.push({ body, release, entered: enteredPromise }); entered(); await gate;
+      const index = requests.length;
+      requests.push({ body, headers: new Headers(req.headers), release, entered: enteredPromise }); entered(); await gate;
+      if (index === failRequestIndex) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "maximum context length exceeded", type: "invalid_request_error", code: "context_length_exceeded" } }));
+        return;
+      }
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ id: `resp-${requests.length}`, object: "response", status: "completed", model: body.model, output: [{ type: "message", content: [{ type: "output_text", text: "ok" }] }], usage: { input_tokens: 1, output_tokens: 1 } }));
     });
@@ -93,10 +100,65 @@ describe("routing reload in-flight HTTP Responses E2E", () => {
       const restored = await state(); expect(restored.pid).toBe(pid); expect(restored.routingFingerprint).toBe(initialSnapshot.routingFingerprint); expect(restored.routingPreset).toBe("openai");
       const c = call(); await waitRequest(2); expect(requests[2]!.body.model).toBe("gpt-6-luna"); requests[2]!.release(); const cr = await c; expect(cr.status).toBe(200); await cr.arrayBuffer();
       expect((await (await fetch(`http://127.0.0.1:${server.port}/healthz`)).json() as any).pid).toBe(pid);
+
+      // A JSON-style custom table has an explicit fallback step. Switch back to the openai
+      // preset while the deepseek first candidate is in flight; the retry must keep the captured
+      // snapshot's second candidate and upstream effort rather than evaluating the newly
+      // adopted live preset.
+      const fallbackConfig = structuredClone(initial) as OcxConfig;
+      delete fallbackConfig.routingPreset;
+      fallbackConfig.routingProfiles = {
+        ...fallbackConfig.routingProfiles,
+        lead: {
+          ...fallbackConfig.routingProfiles!.lead!,
+          routes: {
+            ...fallbackConfig.routingProfiles!.lead!.routes,
+            low: [
+              { candidates: [{ provider: "deepseek", model: "deepseek-flash", upstreamEffort: "low" }] },
+              { candidates: [{ provider: "deepseek", model: "deepseek-chat", upstreamEffort: "high" }] },
+            ],
+          },
+        },
+      };
+      writeRouting(fallbackConfig);
+      const fallbackAdopted = await reload();
+      expect(fallbackAdopted.routingPreset).toBe(null);
+      expect(fallbackAdopted.routingFingerprint).toBe(buildRoutingRuntimeSnapshot(fallbackConfig).routingFingerprint);
+      failRequestIndex = requests.length;
+      const d = call();
+      const dOutcome = await Promise.race([d.then(async r => ({ response: r, body: await r.clone().text() })), Bun.sleep(1500).then(() => null)]);
+      if (dOutcome) throw new Error(`fallback turn rejected before upstream (${dOutcome.response.status}): ${dOutcome.body}`);
+      await waitRequest(failRequestIndex);
+      expect(requests[failRequestIndex]!.body.model).toBe("deepseek-flash");
+      expect(requests[failRequestIndex]!.body.reasoning?.effort).toBe("low");
+
+      const switched = applyRoutingPreset(structuredClone(initial), "openai"); writeRouting(switched);
+      const switchedAdopted = await reload();
+      expect(switchedAdopted.routingPreset).toBe("openai");
+      expect(switchedAdopted.routingFingerprint).toBe(buildRoutingRuntimeSnapshot(switched).routingFingerprint);
+      const switchedState = await state();
+      expect(switchedState.pid).toBe(pid);
+      expect(switchedState.routingPreset).toBe("openai");
+
+      requests[failRequestIndex]!.release();
+      const fallbackIndex = failRequestIndex + 1;
+      await waitRequest(fallbackIndex);
+      expect(requests[fallbackIndex]!.body.model).toBe("deepseek-chat");
+      expect(requests[fallbackIndex]!.body.reasoning_effort).toBe("high");
+      expect(requests[fallbackIndex]!.body.model).not.toBe("gpt-6-luna");
+      expect(requests[fallbackIndex]!.headers.get("authorization")).toBe("Bearer fixture-deepseek-key");
+      expect(requests[fallbackIndex]!.headers.get("authorization")).not.toBe("Bearer fixture-key");
+      requests[fallbackIndex]!.release();
+      const dr = await d;
+      expect(dr.status).toBe(200);
+      const dPayload = await dr.json() as any;
+      expect(JSON.stringify(dPayload)).toContain("ok");
+      expect(requests).toHaveLength(fallbackIndex + 1);
+      expect((await state()).routingPreset).toBe("openai");
     } finally {
       requests.forEach(row => row.release()); globalThis.fetch = originalFetch; await server.stop(true); await new Promise<void>(resolve => upstream.close(() => resolve())); rmSync(home, { recursive: true, force: true });
       if (previousHome === undefined) delete process.env.OPENCODEX_HOME; else process.env.OPENCODEX_HOME = previousHome;
       if (previousToken === undefined) delete process.env.OPENCODEX_API_AUTH_TOKEN; else process.env.OPENCODEX_API_AUTH_TOKEN = previousToken;
     }
-  });
+  }, 15_000);
 });

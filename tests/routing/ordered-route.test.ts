@@ -4,7 +4,8 @@ import { routingProfileIssues, getRoutingProfile } from "../../src/routing/profi
 import { evaluatePolicyProfile } from "../../src/routing/evaluator";
 import { selectOrderedRouteCandidate, type OrderedRoutePlan } from "../../src/routing/ordered-route";
 import { applyRoutingPreset, compileRoutingPreset } from "../../src/routing/presets";
-import { buildRoutingRuntimeSnapshot, createTurnRoutingContext } from "../../src/routing/runtime-snapshot";
+import { buildRoutingRuntimeSnapshot, createRoutingRuntime, createTurnRoutingContext, installRoutingRuntimeForConfig } from "../../src/routing/runtime-snapshot";
+import { routingCatalogRows } from "../../src/server/index/routing-catalog-rows";
 import { clearPolicyAffinity, orderedPlacementKey } from "../../src/routing/session-affinity";
 import type { OcxConfig } from "../../src/types";
 
@@ -62,6 +63,22 @@ describe("ordered policy routes", () => {
     expect(turn.config.providers.openrouter?.models).toContain("@preset/lstack-ling-3-0-flash");
     expect(snapshot.logicalCatalog.map(row => row.id)).toEqual(["lead", "bot", "worker", "expert"]);
     expect(Object.isFrozen(snapshot.routingProfiles.lead)).toBe(true);
+  });
+
+  test("/v1/models logical rows prefer the installed snapshot and retain admission filtering", () => {
+    const base = config(undefined as never, { routingProfiles: {}, routingPreset: "openai", providers: {
+      openai: { adapter: "openai-responses", models: ["gpt-6-luna", "gpt-6.1-sol"] },
+      openrouter: { adapter: "openai-chat", baseUrl: "https://openrouter.example/v1", apiKey: "k" },
+      deepseek: { adapter: "openai-chat", baseUrl: "https://deepseek.example/v1", apiKey: "k", models: ["deepseek-flash"] },
+    } } as Partial<OcxConfig>);
+    const published = applyRoutingPreset(base, "openai");
+    const runtime = createRoutingRuntime(published);
+    installRoutingRuntimeForConfig(published, runtime);
+    // A later raw-config projection drift must not change the published catalog generation.
+    published.routingProfiles = {};
+    expect(routingCatalogRows(published, () => true).map(row => row.id)).toEqual(["lead", "bot", "worker", "expert"]);
+    expect(routingCatalogRows(published, provider => provider === "openai").map(row => row.id)).toEqual(["lead", "worker", "expert"]);
+    expect(routingCatalogRows(published, provider => provider === "deepseek")).toEqual([]);
   });
 
   test("ordered affinity identity uses the same delimiter encoding as affinity lookup", () => {

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SwitchApplyError, canonicalPresetConfig, formatSwitchError, listPresets, readPresetFragment, validatePresetProfiles } from "../../scripts/switch-codex";
+import { applyRoutingPreset } from "../../src/routing/presets";
 import type { OcxConfig } from "../../src/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { repoPath } from "../helpers/repo-root";
@@ -56,6 +57,23 @@ function writePreset(home: string, name: string, payload: unknown): string {
   writeFileSync(file, JSON.stringify(payload));
   return file;
 }
+
+const expectedLogicalCatalogRow = (id: string) => ({
+  id,
+  object: "model",
+  created: 0,
+  owned_by: "opencodex",
+  reasoning: true,
+  reasoning_efforts: [
+    { value: "low", label: "Low Effort" },
+    { value: "medium", label: "Medium Effort" },
+    { value: "high", label: "High Effort" },
+  ],
+  context_window: 400000,
+  max_output_tokens: 128000,
+  opencodex_logical_efforts: ["low", "medium", "high"],
+});
+const expectedLogicalCatalog = ["lead", "bot", "worker", "expert"].map(expectedLogicalCatalogRow);
 
 describe("switch-codex CLI output", () => {
   test("canonicalizes a target from a legacy prior profile and preserves unrelated config", () => {
@@ -270,7 +288,11 @@ describe("switch-codex real control chain", () => {
     try {
       const providers = {
         ...structuredClone(PROVIDERS),
-        openrouter: { ...PROVIDERS.openrouter, apiKey: "fixture-router" },
+        openrouter: {
+          ...PROVIDERS.openrouter, apiKey: "fixture-router",
+          modelReasoningEfforts: { "@preset/lstack-ling-3-0-flash": ["low", "medium", "high"] },
+          modelReasoningEffortMap: { "@preset/lstack-ling-3-0-flash": { low: "low", medium: "medium", high: "high" } },
+        },
         deepseek: { ...PROVIDERS.deepseek, apiKey: "fixture-deepseek" },
       };
       const initial = fixtureConfig({
@@ -404,6 +426,45 @@ setInterval(() => {}, 1000);
       const finalStatus = await runSwitch(["status"]);
       expect(finalStatus.exitCode).toBe(0);
       expect(finalStatus.stdout).toContain("Active preset: openai.json");
+
+      const builtInPresetFragment = (name: "openai" | "deepseek") => ({
+        routingPreset: name,
+        routingProfiles: applyRoutingPreset(fixtureConfig(), name).routingProfiles,
+      });
+      writeFileSync(join(presetDir, "catalog-openai.json"), JSON.stringify(builtInPresetFragment("openai")));
+      writeFileSync(join(presetDir, "catalog-deepseek.json"), JSON.stringify(builtInPresetFragment("deepseek")));
+      const fetchLogicalCatalog = async () => {
+        const response = await fetch(`http://127.0.0.1:${port}/v1/models`);
+        expect(response.status).toBe(200);
+        const body = await response.json() as { data: Array<Record<string, unknown>> };
+        return body.data.filter(row => ["lead", "bot", "worker", "expert"].includes(String(row.id)));
+      };
+
+      const catalogOpenai = await runSwitch(["catalog-openai"]);
+      expect(catalogOpenai.stderr).toBe("");
+      expect(catalogOpenai.exitCode).toBe(0);
+      expect(catalogOpenai.stdout).toContain("OpenCodeX preset switched to catalog-openai.");
+      expect(await fetchLogicalCatalog()).toEqual(expectedLogicalCatalog);
+      const catalogOpenaiStatus = await runSwitch(["status"]);
+      expect(catalogOpenaiStatus.stdout).toContain("Active preset: catalog-openai.json");
+
+      const catalogOpenaiBytes = readFileSync(configPath);
+      const catalogDeepseek = await runSwitch(["catalog-deepseek"]);
+      expect(catalogDeepseek.stderr).toBe("");
+      expect(catalogDeepseek.exitCode).toBe(0);
+      expect(catalogDeepseek.stdout).toContain("OpenCodeX preset switched to catalog-deepseek.");
+      expect(await fetchLogicalCatalog()).toEqual(expectedLogicalCatalog);
+      const catalogDeepseekStatus = await runSwitch(["status"]);
+      expect(catalogDeepseekStatus.stdout).toContain("Active preset: catalog-deepseek.json");
+
+      const catalogRollback = await runSwitch(["rollback"]);
+      expect(catalogRollback.stderr).toBe("");
+      expect(catalogRollback.exitCode).toBe(0);
+      expect(catalogRollback.stdout).toContain("OpenCodeX config restored from snapshot");
+      expect(readFileSync(configPath).equals(catalogOpenaiBytes)).toBe(true);
+      expect(await fetchLogicalCatalog()).toEqual(expectedLogicalCatalog);
+      const catalogRollbackStatus = await runSwitch(["status"]);
+      expect(catalogRollbackStatus.stdout).toContain("Active preset: catalog-openai.json");
     } finally {
       if (serverChild) {
         serverChild.kill("SIGTERM");

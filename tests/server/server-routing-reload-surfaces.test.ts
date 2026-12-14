@@ -72,17 +72,35 @@ describe("a preset reload reaches every admitted client surface", () => {
       // Force the routed compaction fallback: the native compact endpoint is not under test.
       if (path.endsWith("/responses/compact")) return json({ error: { message: "no native compact here" } }, 404);
       if (path.endsWith("/chat/completions")) {
+        if (body.stream === true) {
+          const chunk = { id: "chatcmpl-fixture", object: "chat.completion.chunk", created: 0, model: body.model };
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.end([
+            { ...chunk, choices: [{ index: 0, delta: { role: "assistant", content: "ok" }, finish_reason: null }] },
+            { ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } },
+          ].map(event => `data: ${JSON.stringify(event)}\n\n`).join("") + "data: [DONE]\n\n");
+          return;
+        }
         return json({ id: "chatcmpl-fixture", object: "chat.completion", created: 0, model: body.model, choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } });
       }
       const envelope = {
         id: "resp-fixture", object: "response", status: "completed", model: body.model,
-        // Routed compaction needs exactly one compaction item; the other surfaces ignore it.
-        output: [{ type: "compaction", encrypted_content: encodeCompactionSummary("fixture summary") }],
+        output: [
+          { type: "message", id: "msg-fixture", role: "assistant", content: [{ type: "output_text", text: "ok", annotations: [] }] },
+          // Routed compaction needs exactly one compaction item; the other surfaces ignore it.
+          { type: "compaction", encrypted_content: encodeCompactionSummary("fixture summary") },
+        ],
         usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
       };
       if (body.stream) {
         res.writeHead(200, { "content-type": "text/event-stream" });
-        res.end(`event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: envelope })}\n\n`);
+        const events = [
+          { type: "response.created", response: { id: envelope.id, object: "response", created_at: 0, model: body.model, status: "in_progress", output: [] } },
+          { type: "response.output_text.delta", item_id: "msg-fixture", output_index: 0, content_index: 0, delta: "ok" },
+          { type: "response.output_text.done", item_id: "msg-fixture", output_index: 0, content_index: 0, text: "ok" },
+          { type: "response.completed", response: envelope },
+        ];
+        res.end(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
         return;
       }
       return json(envelope);
@@ -124,17 +142,38 @@ describe("a preset reload reaches every admitted client surface", () => {
         expect(reload.status).toBe(200);
         return ((await reload.json()) as { routingPreset: string | null }).routingPreset;
       };
+      const expectSurfaceContent = (surface: string, payload: any) => {
+        if (surface === "chat completions (Pi)") {
+          expect(payload.choices?.[0]?.message?.content).toBe("ok");
+          expect(payload.choices?.[0]?.finish_reason).toBe("stop");
+        } else if (surface === "messages (Claude Code)") {
+          expect(payload.type).toBe("message");
+          expect(payload.role).toBe("assistant");
+          expect(payload.stop_reason).toBe("end_turn");
+          expect(payload.content).toContainEqual({ type: "text", text: "ok" });
+        } else {
+          expect(payload.error).toBeUndefined();
+          expect(Array.isArray(payload.output)).toBe(true);
+          expect(JSON.stringify(payload.output)).toContain("fixture summary");
+        }
+      };
       for (const { surface, path, body } of surfaces) {
         // Start every surface from a known generation; a previous iteration left deepseek running.
         expect(await reloadTo(structuredClone(initial))).toBe("openai");
         calls.length = 0;
-        await call(path, body);
+        const initialResponse = await call(path, body);
+        expect({ surface, status: initialResponse.status }).toEqual({ surface, status: 200 });
+        const initialPayload = await initialResponse.json();
         expect({ surface, models: models() }).toEqual({ surface, models: ["gpt-6-luna"] });
+        expectSurfaceContent(surface, initialPayload);
 
         expect(await reloadTo(applyRoutingPreset(structuredClone(initial), "deepseek"))).toBe("deepseek");
         calls.length = 0;
-        await call(path, body);
+        const deepseekResponse = await call(path, body);
+        expect({ surface, status: deepseekResponse.status }).toEqual({ surface, status: 200 });
+        const deepseekPayload = await deepseekResponse.json();
         expect({ surface, models: models() }).toEqual({ surface, models: ["deepseek-flash"] });
+        expectSurfaceContent(surface, deepseekPayload);
       }
     } finally {
       globalThis.fetch = originalFetch;
