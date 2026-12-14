@@ -2,6 +2,8 @@ import { formatErrorResponse } from "../../bridge";
 import { markProxyError } from "../../lib/client-error-body";
 import type { RouteResult } from "../../router";
 import type { RouteDecisionTraceV1 } from "../../routing/trace";
+import type { OrderedRoutePlan } from "../../routing/ordered-route";
+import type { TurnRoutingContext } from "../../routing/runtime-snapshot";
 import { resolveOpenAiVirtualModel } from "../../providers/openai-virtual-models";
 import type { AdapterEvent } from "../../types";
 
@@ -11,6 +13,13 @@ export interface PolicyRequestScope {
   eligibility?: ReadonlySet<string>;
   readonly triedDestinations: Set<string>;
   preparedDestination?: string;
+  /** Request-captured routing context shared by initial evaluation and fallbacks. */
+  turnRoutingContext?: TurnRoutingContext;
+  /** Complete ordered plan; diagnostic trace rows are never the execution authority. */
+  orderedPlan?: OrderedRoutePlan;
+  /** Complete ordered evaluation eligibility, aligned with plan step/candidate indices. */
+  orderedEligibility?: ReadonlyMap<string, boolean>;
+  orderedSelected?: { provider: string; model: string; upstreamEffort?: string; stepIndex: number; candidateIndex: number };
 }
 
 export function policyDestinationKey(provider: string, model: string): string {
@@ -105,6 +114,9 @@ export function capturePolicyRequestRoute(scope: PolicyRequestScope, route: Rout
   if (!scope.eligibility && route.policyEligibility && route.routeDecision?.routeKind === "policy") {
     scope.eligibility = new Set(route.policyEligibility);
     scope.decision = route.routeDecision;
+    if (route.orderedPlan) scope.orderedPlan = route.orderedPlan;
+    if (route.orderedEligibility) scope.orderedEligibility = route.orderedEligibility;
+    if (route.orderedSelected) scope.orderedSelected = route.orderedSelected;
   }
   if (!scope.eligibility) return route;
   if (!scope.eligibility.has(policyDestinationKey(route.providerName, route.modelId))) {

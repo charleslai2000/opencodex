@@ -8,8 +8,8 @@ import { restoreLocalFailureState, takeLocalFailureState, type LocalFailureState
 import { linkRequestSessionLane } from "../request-log-conversation";
 import type { OcxConfig } from "../../types";
 import type { RouteCandidateTrace, RouteDecisionTraceV1 } from "../../routing/trace";
-import { forgetOrderedAffinity, rememberOrderedAffinity } from "../../routing/session-affinity";
-import { orderedCandidateKey } from "../../routing/ordered-route";
+import { forgetOrderedAffinity } from "../../routing/session-affinity";
+import { orderedCandidateKey, selectOrderedRouteCandidate } from "../../routing/ordered-route";
 import { rankCandidatesByHrw } from "../../routing/replica-placement";
 import { handleResponses as handleResponsesCore } from "./core";
 import { requestPacingOverloadResponse } from "./pacing-overload";
@@ -21,6 +21,7 @@ import { routeConcreteModel } from "../../router";
 import { isPolicyCandidateRefusal, isMandatoryToolChoiceRefusal, mandatoryToolChoiceUnavailableResponse, policyWireDestination, type PolicyRequestScope } from "./policy-request-scope";
 import { fallbackTriggerForStatus, guardFallbackHop } from "../../routing/fallback-policy";
 import { captureAdmissionPolicy } from "../capture-admission-policy";
+import { routingTurnContextForConfig } from "../../routing/runtime-snapshot";
 import { captureHostedAdvisorSpendScope } from "./hosted-advisor-spend";
 import { upstreamCodeForComboFailure } from "../../bridge/errors";
 
@@ -41,14 +42,23 @@ function orderedKey(candidate: RouteCandidateTrace): string {
     : candidateKey(candidate);
 }
 
-function orderedFallbackCandidates(trace: RouteDecisionTraceV1, tried: ReadonlySet<string>, placementKey?: string): RouteCandidateTrace[] {
-  const ordered = trace.candidates.filter(candidate => candidate.stepIndex !== undefined && candidate.candidateIndex !== undefined);
-  for (const stepIndex of [...new Set(ordered.map(candidate => candidate.stepIndex!))].sort((a, b) => a - b)) {
-    const remaining = ordered.filter(candidate => candidate.stepIndex === stepIndex && candidate.eligible
-      && candidate.exclusions.length === 0 && !tried.has(orderedKey(candidate)));
-    if (remaining.length) return placementKey ? rankCandidatesByHrw(placementKey, remaining) : remaining;
-  }
-  return [];
+function orderedFallbackCandidates(scope: PolicyRequestScope, tried: ReadonlySet<string>, placementKey?: string): RouteCandidateTrace[] {
+  const plan = scope.orderedPlan;
+  const eligibility = scope.orderedEligibility;
+  if (!plan || !eligibility) return [];
+  const selected = selectOrderedRouteCandidate(plan,
+    candidate => eligibility.get(orderedCandidateKey(candidate)) === true,
+    new Set([...tried].flatMap(key => {
+      const [step, index, provider, model] = key.split("\\u0000");
+      return Number.isInteger(Number(step)) && Number.isInteger(Number(index)) ? [`${step}\\u0000${index}\\u0000${provider}\\u0000${model}`] : [];
+    })),
+    rows => {
+      const ranked = placementKey ? rankCandidatesByHrw(placementKey, rows) : rows;
+      return ranked[0];
+    });
+  if (!selected) return [];
+  const row = scope.decision?.candidates.find(candidate => candidate.stepIndex === selected.candidate.stepIndex && candidate.candidateIndex === selected.candidate.candidateIndex);
+  return row ? [row] : [];
 }
 
 /**
@@ -228,11 +238,15 @@ export async function handleResponsesWithPolicyFallback(
   let requestBodyReadNotified = false;
   let storedPool401ReplayDispatched = false;
   let rawBody: Record<string, unknown> | null = null;
+  const sharedTurnContext = routingTurnContextForConfig(config);
+  if (sharedTurnContext) policyScope.turnRoutingContext ??= sharedTurnContext;
   const coreOptions: CoreOptions = {
     ...options,
+    ...(policyScope.turnRoutingContext ? { routingTurnContext: policyScope.turnRoutingContext } : {}),
     advisorAdmissionPolicy: options.advisorAdmissionPolicy ?? captureAdmissionPolicy(config, options.admission, options.admissionScope),
     hostedAdvisorSpendScope: captureHostedAdvisorSpendScope(options),
     policyRequestScope: policyScope,
+    ...(policyScope.turnRoutingContext ? { routingTurnContext: policyScope.turnRoutingContext } : {}),
     openAiSidecarAuth: options.openAiSidecarAuth === undefined
       ? captureExplicitOpenAiCallerAuth(req.headers, config) : options.openAiSidecarAuth,
     nativeCallerAuth: options.nativeCallerAuth === undefined
@@ -309,7 +323,7 @@ export async function handleResponsesWithPolicyFallback(
 
   while (!storedPool401ReplayDispatched && await shouldHopPolicyCandidate(response, req.signal)) {
     if (req.signal.aborted) return response;
-    const candidates = hasOrderedCandidates ? orderedFallbackCandidates(initialTrace, tried, orderedPlacementKey) : rankPolicyFallbackCandidates(initialTrace, tried);
+    const candidates = hasOrderedCandidates ? orderedFallbackCandidates(policyScope, tried, orderedPlacementKey) : rankPolicyFallbackCandidates(initialTrace, tried);
     const next = candidates.find(candidate => staysWithinPolicyAfterRedirect(config, policyEligibility, candidate, policyScope.triedDestinations));
     if (!next) {
       if (!toolChoiceRefusalsOnly) return response;
@@ -353,6 +367,7 @@ export async function handleResponsesWithPolicyFallback(
         const nextResponse = await runCore(retryRequest, config, logCtx, {
           ...coreOptions,
           policyFallbackCandidate: next,
+          ...(policyScope.turnRoutingContext ? { routingTurnContext: policyScope.turnRoutingContext } : {}),
           // A shadow-intercepted request retried on a candidate keeps helper isolation and
           // its suppressed selector label; a first-party policy request leaves the flag unset.
           ...(logCtx.shadowCallRewrittenFrom ? { shadowCallIntercepted: true } : {}),
@@ -373,7 +388,6 @@ export async function handleResponsesWithPolicyFallback(
           restoreLocalFailureState(logCtx, failureLocal);
         } else {
           // Dispatched: only a candidate that was not locally skipped counts as a taken hop.
-          if (nextResponse.status < 400 && logCtx.orderedAffinityKey && logCtx.orderedAffinityTarget) rememberOrderedAffinity(logCtx.orderedAffinityKey, logCtx.orderedAffinityTarget);
           try { await response.body?.cancel(); } catch { /* the dispatched candidate replaces the retained failure */ }
           hop.commit();
           response = nextResponse;

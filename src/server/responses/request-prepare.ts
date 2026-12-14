@@ -792,7 +792,7 @@ export async function prepareResponsesRequest(
     const placementPrincipal = principal;
     const lane = getOrAllocateRequestSessionLane(req);
     const evidence = routeEvidence(options, parsed);
-    const routed = pinnedComboContinuation(selector) ?? routeModel(config, selector, evidence, { principal, placementPrincipal, sessionLane: lane });
+    const routed = pinnedComboContinuation(selector) ?? routeModel(config, selector, evidence, { principal, placementPrincipal, sessionLane: lane }, options.routingTurnContext);
     if (routed.routeKind === "policy" && !routed.orderedRoute && routed.routeDecision?.profile) {
       const key = policyAffinityKey(principal, routed.routeDecision.profile.id, lane);
       if (key) {
@@ -811,6 +811,9 @@ export async function prepareResponsesRequest(
     }
     if (routed.orderedRoute) {
       logCtx.routeDecision = routed.routeDecision;
+      policyScope.orderedPlan = routed.orderedPlan;
+      policyScope.orderedEligibility = routed.orderedEligibility;
+      policyScope.orderedSelected = routed.orderedSelected;
       logCtx.orderedPlacementKey = placementPrincipal && routed.routeDecision?.profile && evidence.reasoningEffort
         ? orderedPlacementKey(placementPrincipal, routed.routeDecision.profile.id, evidence.reasoningEffort, lane) : undefined;
       logCtx.orderedAffinityKey = routed.routeDecision?.profile && evidence.reasoningEffort

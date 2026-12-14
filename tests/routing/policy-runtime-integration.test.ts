@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { loadConfig, saveConfig } from "../../src/config";
 import { startServer } from "../../src/server";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
-import { clearPolicyAffinity, policyAffinityKey, lookupPolicyAffinity } from "../../src/routing/session-affinity";
+import { clearPolicyAffinity, orderedAffinityKey, lookupOrderedAffinity, policyAffinityKey, lookupPolicyAffinity } from "../../src/routing/session-affinity";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { createServerTracker } from "../helpers/leftover-servers";
 
@@ -19,12 +19,15 @@ function config(baseUrl: string): OcxConfig {
   const provider = (model: string): OcxProviderConfig => ({ adapter: "openai-chat", baseUrl, apiKey: "test", allowPrivateNetwork: true, models: [model], modelReasoningEfforts: { [model]: ["low", "medium", "high", "xhigh"] }, modelReasoningEffortMap: { [model]: { low: "low", medium: "medium", high: "high", xhigh: "xhigh" } }, modelCapabilities: { [model]: { supportsReasoningEffort: true } } });
   return { port: 0, defaultProvider: "a", providers: { a: provider("alpha"), b: provider("beta") }, routingProfiles: { fast: { alias: "fast", candidates: [{ provider: "a", model: "alpha" }, { provider: "b", model: "beta" }], unknownEvidence: { capability: "allow", health: "penalize", quota: "penalize", cost: "penalize" } } } } as OcxConfig;
 }
-function upstream(options: { status?: number; delay?: boolean } = {}) {
+function upstream(options: { status?: number; delay?: boolean; failFirst?: number } = {}) {
   const captured: Array<Record<string, unknown>> = [];
   let release: (() => void) | undefined;
+  let sends = 0;
   const server = Bun.serve({ port: 0, async fetch(req) {
     captured.push(await req.json() as Record<string, unknown>);
+    sends++;
     if (options.delay) await new Promise<void>(resolve => { release = resolve; });
+    if (options.failFirst && sends <= options.failFirst) return Response.json({ error: { message: "temporary failure", code: "server_error" } }, { status: 503 });
     if (options.status) return Response.json({ error: { message: "failed" } }, { status: options.status });
     return new Response([`data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant", content: "ok" } }] })}\n\n`, `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1 } })}\n\n`, "data: [DONE]\n\n"].join(""), { headers: { "Content-Type": "text/event-stream" } });
   } });
@@ -32,6 +35,28 @@ function upstream(options: { status?: number; delay?: boolean } = {}) {
 }
 
 describe("Policy runtime real Handler integration", () => {
+  test("OpenAI preset bot/medium falls back from OpenRouter to DeepSeek and stays sticky", async () => {
+    const mock = upstream({ failFirst: 1 });
+    const cfg = config(`${mock.server.url}/v1`);
+    cfg.routingPreset = "openai";
+    cfg.providers.openai = { adapter: "openai-responses", authMode: "forward", baseUrl: "https://chatgpt.com/backend-api/codex", models: ["gpt-6-luna", "gpt-6.1-sol"] };
+    cfg.providers.openrouter = { adapter: "openai-chat", baseUrl: `${mock.server.url}/v1`, apiKey: "test", allowPrivateNetwork: true };
+    cfg.providers.deepseek = { adapter: "openai-chat", baseUrl: `${mock.server.url}/v1`, apiKey: "test", allowPrivateNetwork: true, models: ["deepseek-flash"] };
+    saveConfig(cfg);
+    const server = servers.startServer(0);
+    try {
+      const send = () => fetch(new URL("/v1/chat/completions", server.url), { method: "POST", headers: { "content-type": "application/json", "x-session-id": "preset-session" }, body: JSON.stringify({ model: "bot", reasoning_effort: "medium", messages: [{ role: "user", content: "hi" }] }) });
+      const first = await send(); expect(first.status).toBe(200); await first.text();
+      expect(mock.captured.slice(0, 2)).toMatchObject([
+        { model: "@preset/lstack-ling-3-0-flash", reasoning_effort: "medium" },
+        { model: "deepseek-flash", reasoning_effort: "high" },
+      ]);
+      const principal = (await import("../../src/server/auth-cors")).contextPrincipalIdOf;
+      expect(typeof principal).toBe("function");
+      const second = await send(); expect(second.status).toBe(200); await second.text();
+      expect(mock.captured[2]).toMatchObject({ model: "deepseek-flash", reasoning_effort: "high" });
+    } finally { await server.stop(true); mock.server.stop(true); }
+  });
   test("routes a real Chat request to the evaluator winner and captures model and effort on wire", async () => {
     const mock = upstream(); const base = config(`${mock.server.url}/v1`); saveConfig(base); const server = servers.startServer(0);
     try {

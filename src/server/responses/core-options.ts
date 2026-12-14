@@ -139,6 +139,8 @@ export interface HandleResponsesOptions {
   policyRequestScope?: PolicyRequestScope;
   /** Internal concrete selector chosen from the original policy evaluation. */
   policyFallbackCandidate?: { provider: string; model: string };
+  /** Request-captured routing context reused by policy retries. */
+  routingTurnContext?: import("../../routing/runtime-snapshot").TurnRoutingContext;
   /** Internal routed-compaction recovery: one logical request, one emergency target. */
   compactionRecoveryAttempted?: boolean;
   /** Provider admitted by the recovery parent for its single child. */

@@ -53,7 +53,7 @@ import {
 import { getRoutingProfile, resolvePolicyProfileId, policyModelId, POLICY_NAMESPACE, type NormalizedRoutingProfile } from "./routing/profile";
 import { routingTurnContextForConfig } from "./routing/runtime-snapshot";
 import { evaluatePolicyProfile, type PolicyRequestEvidence } from "./routing/evaluator";
-import { orderedPlacementKey, selectOrderedRouteCandidate, type OrderedRoutePlan } from "./routing/ordered-route";
+import { orderedCandidateKey, orderedPlacementKey, selectOrderedRouteCandidate, type OrderedRoutePlan } from "./routing/ordered-route";
 import { rankCandidatesByHrw } from "./routing/replica-placement";
 import { forgetOrderedAffinity, forgetPolicyAffinity, lookupOrderedAffinity, lookupPolicyAffinity, orderedAffinityKey, policyAffinityKey, rememberPolicyAffinity } from "./routing/session-affinity";
 import { assemblePolicyCandidateEvidence } from "./routing/compatibility/assemble";
@@ -112,12 +112,15 @@ function routeOrderedProfile(config: OcxConfig, profile: NormalizedRoutingProfil
   if (!selected) throw new NoEligiblePolicyCandidateError(policyId);
   if (bound && !affinitySelected && affinityKey) forgetOrderedAffinity(affinityKey);
   const selectedIndex = traces.findIndex(row => row.stepIndex === selected.candidate.stepIndex && row.candidateIndex === selected.candidate.candidateIndex);
+  const orderedEligibility = new Map<string, boolean>();
+  for (const step of plan.steps) for (const candidate of step.candidates) orderedEligibility.set(orderedCandidateKey(candidate), ranked[candidate.stepIndex]?.[candidate.candidateIndex]?.eligible === true);
   const trace = buildRouteDecisionTrace({ requestedModel: policyModelId(policyId), routeKind: "policy",
     profile: { id: profile.id, revision: profile.revision }, requirements: [], candidates: traces,
     selected: { provider: selected.candidate.provider, model: selected.candidate.model, candidateIndex: selectedIndex,
       reason: affinitySelected ? "affinity-hit" : bound ? "affinity-invalidated" : placementKey ? "ordered-hrw" : "ordered-step" } });
   const routed = routeModelInternal(config, `${selected.candidate.provider}/${selected.candidate.model}`, true);
   return { ...routed, routeKind: "policy", orderedRoute: true, orderedUpstreamEffort: selected.candidate.upstreamEffort,
+    orderedPlan: plan, orderedEligibility, orderedSelected: selected.candidate,
     routeReason: trace.selected.reason, routeDecision: trace };
 }
 
@@ -149,6 +152,9 @@ export interface RouteResult {
   routeKind: RouteDecisionKind;
   orderedRoute?: true;
   orderedUpstreamEffort?: string;
+  orderedPlan?: OrderedRoutePlan;
+  orderedEligibility?: ReadonlyMap<string, boolean>;
+  orderedSelected?: { provider: string; model: string; upstreamEffort?: string; stepIndex: number; candidateIndex: number };
   /** Stable wire reason code for the selected route (RI-01). */
   routeReason: string;
   codexAccountMode?: CodexAccountMode;
@@ -520,6 +526,7 @@ function routeModelInternal(
   preview = false,
   redirectState: BlockedModelRedirectState = { visited: new Set<string>(), edges: 0, requestedModel: modelId },
   affinityContext?: PolicyAffinityContext,
+  suppliedTurnContext?: import("./routing/runtime-snapshot").TurnRoutingContext,
 ): RouteResult {
   const slash = modelId.indexOf("/");
   // Policy namespace is system-reserved: an explicit `policy/<id>` or a
@@ -530,7 +537,7 @@ function routeModelInternal(
   // policy selectors fail before ordinary provider/default resolution.
   // Requests consume only an already-published runtime snapshot. Direct native
   // callers without one keep their input config; they never compile/validate it.
-  const turnContext = !bypassCombos ? routingTurnContextForConfig(config) : undefined;
+  const turnContext = !bypassCombos ? suppliedTurnContext ?? routingTurnContextForConfig(config) : undefined;
   const runtimeSnapshot = turnContext?.snapshot;
   const routingConfig = turnContext?.config ?? config;
   const policyId = !bypassCombos ? resolvePolicyProfileId(routingConfig, modelId) : null;
@@ -845,8 +852,9 @@ export function routeModel(
   modelId: string,
   policyEvidence?: PolicyRequestEvidence,
   affinityContext?: PolicyAffinityContext,
+  turnContext?: import("./routing/runtime-snapshot").TurnRoutingContext,
 ): RouteResult {
-  const route = routeModelInternal(config, modelId, false, policyEvidence, false, false, undefined, affinityContext);
+  const route = routeModelInternal(config, modelId, false, policyEvidence, false, false, undefined, affinityContext, turnContext);
   return routeWithDecisionTrace(config, modelId, route);
 }
 
