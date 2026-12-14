@@ -303,6 +303,7 @@ async function handleChatCompletionsWithBudget(
   if (req.headers.get("x-opencodex-grok") === "1") logCtx.surface = "grok";
   let callerAuthorizationRoute = false;
   let routeMayChangeCredentialDomain = false;
+  let requestRoutingTurnContext: import("../routing/runtime-snapshot").TurnRoutingContext | undefined;
   let settledRoute: ReturnType<typeof routeModel> | null = null;
   let chatNativeRoute: ReturnType<typeof routeModel> | null = null;
   // Why the native Chat lane was not taken; stays `unknown-model` when routing threw.
@@ -310,7 +311,8 @@ async function handleChatCompletionsWithBudget(
   try {
     const sessionLane = getOrAllocateRequestSessionLane(req);
     const principal = contextPrincipalIdOf(logIds?.admission);
-    const route = routeModel(config, chatBody.model as string, evidenceFromBody(chatBody), { principal, placementPrincipal: principal, sessionLane });
+    requestRoutingTurnContext = (await import("../routing/runtime-snapshot")).routingTurnContextForConfig(config);
+    const route = routeModel(config, chatBody.model as string, evidenceFromBody(chatBody), { principal, placementPrincipal: principal, sessionLane }, requestRoutingTurnContext);
     // Preserve the routed destination for Go recognition, then settle the wire before
     // deriving protocol-scoped affinity. Recognition must not inspect the flipped adapter.
     const routedProvider = route.provider;
@@ -688,6 +690,7 @@ async function handleChatCompletionsWithBudget(
     abortSignal: req.signal,
     // Body is Responses-shaped by now, but the client spoke Chat Completions.
     inboundWire: "chat",
+    ...(requestRoutingTurnContext ? { routingTurnContext: requestRoutingTurnContext } : {}),
     chatInstructionImage: chatHasInstructionImage(chatBody),
     chatRawReasoningVisible: rawReasoningVisible,
     // A Chat caller may send an explicit empty `tools` array — a deny-all declaration the
