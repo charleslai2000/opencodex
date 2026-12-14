@@ -48,10 +48,7 @@ function orderedFallbackCandidates(scope: PolicyRequestScope, tried: ReadonlySet
   if (!plan || !eligibility) return [];
   const selected = selectOrderedRouteCandidate(plan,
     candidate => eligibility.get(orderedCandidateKey(candidate)) === true,
-    new Set([...tried].flatMap(key => {
-      const [step, index, provider, model] = key.split("\\u0000");
-      return Number.isInteger(Number(step)) && Number.isInteger(Number(index)) ? [`${step}\\u0000${index}\\u0000${provider}\\u0000${model}`] : [];
-    })),
+    tried,
     rows => {
       const ranked = placementKey ? rankCandidatesByHrw(placementKey, rows) : rows;
       return ranked[0];
@@ -349,12 +346,7 @@ export async function handleResponsesWithPolicyFallback(
       return hop.response;
     }
     tried.add(hasOrderedCandidates ? orderedKey(next) : candidateKey(next));
-    if (hasOrderedCandidates && logCtx.orderedAffinityKey) {
-      forgetOrderedAffinity(logCtx.orderedAffinityKey);
-      if (next.stepIndex !== undefined && next.candidateIndex !== undefined && next.upstreamEffort) {
-        logCtx.orderedAffinityTarget = { stepIndex: next.stepIndex, candidateIndex: next.candidateIndex, provider: next.provider, model: next.model, upstreamEffort: next.upstreamEffort };
-      }
-    }
+    if (hasOrderedCandidates && logCtx.orderedAffinityKey) forgetOrderedAffinity(logCtx.orderedAffinityKey);
 
     // Retain the failed response's log owner until a candidate actually replaces it. This is
     // deliberately shallow: completed attempts and the live spend tracker keep their identity.
