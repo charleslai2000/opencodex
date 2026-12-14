@@ -39,14 +39,18 @@ describe("Policy runtime real Handler integration", () => {
     const mock = upstream({ failFirst: 1 });
     const cfg = config(`${mock.server.url}/v1`);
     cfg.routingPreset = "openai";
-    cfg.providers.openai = { adapter: "openai-responses", authMode: "forward", baseUrl: "https://chatgpt.com/backend-api/codex", models: ["gpt-6-luna", "gpt-6.1-sol"] };
+    cfg.providers.openai = { adapter: "openai-responses", authMode: "forward", baseUrl: "https://chatgpt.com/backend-api/codex", apiKey: "test", models: ["gpt-6-luna", "gpt-6.1-sol"] };
+    cfg.routingProfiles = { bot: { alias: "bot", routes: { medium: [
+      { candidates: [{ provider: "openrouter", model: "@preset/lstack-ling-3-0-flash", upstreamEffort: "medium" }] },
+      { candidates: [{ provider: "deepseek", model: "deepseek-flash", upstreamEffort: "high" }] },
+    ] }, advertisedContextWindow: 400000, advertisedMaxOutputTokens: 128000 } };
     cfg.providers.openrouter = { adapter: "openai-chat", baseUrl: `${mock.server.url}/v1`, apiKey: "test", allowPrivateNetwork: true };
     cfg.providers.deepseek = { adapter: "openai-chat", baseUrl: `${mock.server.url}/v1`, apiKey: "test", allowPrivateNetwork: true, models: ["deepseek-flash"] };
     saveConfig(cfg);
     const server = servers.startServer(0);
     try {
       const send = () => fetch(new URL("/v1/chat/completions", server.url), { method: "POST", headers: { "content-type": "application/json", "x-session-id": "preset-session" }, body: JSON.stringify({ model: "bot", reasoning_effort: "medium", messages: [{ role: "user", content: "hi" }] }) });
-      const first = await send(); expect(first.status).toBe(200); await first.text();
+      const first = await send(); const firstBody = await first.text(); if (first.status !== 200) throw new Error(`unexpected response ${first.status}: ${firstBody}`); expect(first.status).toBe(200);
       expect(mock.captured.slice(0, 2)).toMatchObject([
         { model: "@preset/lstack-ling-3-0-flash", reasoning_effort: "medium" },
         { model: "deepseek-flash", reasoning_effort: "high" },

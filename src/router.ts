@@ -120,7 +120,8 @@ function routeOrderedProfile(config: OcxConfig, profile: NormalizedRoutingProfil
       reason: affinitySelected ? "affinity-hit" : bound ? "affinity-invalidated" : placementKey ? "ordered-hrw" : "ordered-step" } });
   const routed = routeModelInternal(config, `${selected.candidate.provider}/${selected.candidate.model}`, true);
   return { ...routed, routeKind: "policy", orderedRoute: true, orderedUpstreamEffort: selected.candidate.upstreamEffort,
-    orderedPlan: plan, orderedEligibility, orderedSelected: selected.candidate,
+    orderedPlan: plan, orderedEligibility, orderedSelected: selected.candidate, orderedCandidates: traces,
+    policyEligibility: new Set(traces.filter(row => row.eligible).map(row => `${row.provider}\\u0000${row.model}`)),
     routeReason: trace.selected.reason, routeDecision: trace };
 }
 
@@ -155,6 +156,7 @@ export interface RouteResult {
   orderedPlan?: OrderedRoutePlan;
   orderedEligibility?: ReadonlyMap<string, boolean>;
   orderedSelected?: { provider: string; model: string; upstreamEffort?: string; stepIndex: number; candidateIndex: number };
+  orderedCandidates?: RouteCandidateTrace[];
   /** Stable wire reason code for the selected route (RI-01). */
   routeReason: string;
   codexAccountMode?: CodexAccountMode;
@@ -580,8 +582,7 @@ function routeModelInternal(
     )) {
       throw new NoEligiblePolicyCandidateError(policyId, evaluation.trace);
     }
-    if (bound && affinityKey && selected.provider === bound.provider && selected.model === bound.model) rememberPolicyAffinity(affinityKey, bound, now);
-    return {
+      return {
       ...routed,
       routeKind: "policy" as const,
       routeReason: routed.routeReason === "blocked-model-redirect" ? "blocked-model-redirect" : "policy-selected",

@@ -54,7 +54,7 @@ function orderedFallbackCandidates(scope: PolicyRequestScope, tried: ReadonlySet
       return ranked[0];
     });
   if (!selected) return [];
-  const row = scope.decision?.candidates.find(candidate => candidate.stepIndex === selected.candidate.stepIndex && candidate.candidateIndex === selected.candidate.candidateIndex);
+  const row = scope.orderedCandidates?.find(candidate => candidate.stepIndex === selected.candidate.stepIndex && candidate.candidateIndex === selected.candidate.candidateIndex);
   return row ? [row] : [];
 }
 
@@ -239,7 +239,6 @@ export async function handleResponsesWithPolicyFallback(
   if (sharedTurnContext) policyScope.turnRoutingContext ??= sharedTurnContext;
   const coreOptions: CoreOptions = {
     ...options,
-    ...(policyScope.turnRoutingContext ? { routingTurnContext: policyScope.turnRoutingContext } : {}),
     advisorAdmissionPolicy: options.advisorAdmissionPolicy ?? captureAdmissionPolicy(config, options.admission, options.admissionScope),
     hostedAdvisorSpendScope: captureHostedAdvisorSpendScope(options),
     policyRequestScope: policyScope,
@@ -380,6 +379,9 @@ export async function handleResponsesWithPolicyFallback(
           restoreLocalFailureState(logCtx, failureLocal);
         } else {
           // Dispatched: only a candidate that was not locally skipped counts as a taken hop.
+          if (hasOrderedCandidates && logCtx.orderedAffinityKey && next.stepIndex !== undefined && next.candidateIndex !== undefined && next.upstreamEffort) {
+            logCtx.orderedAffinityTarget = { stepIndex: next.stepIndex, candidateIndex: next.candidateIndex, provider: next.provider, model: next.model, upstreamEffort: next.upstreamEffort };
+          }
           try { await response.body?.cancel(); } catch { /* the dispatched candidate replaces the retained failure */ }
           hop.commit();
           response = nextResponse;

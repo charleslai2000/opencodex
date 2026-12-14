@@ -814,6 +814,7 @@ export async function prepareResponsesRequest(
       policyScope.orderedPlan = routed.orderedPlan;
       policyScope.orderedEligibility = routed.orderedEligibility;
       policyScope.orderedSelected = routed.orderedSelected;
+      policyScope.orderedCandidates = routed.orderedCandidates;
       logCtx.orderedPlacementKey = placementPrincipal && routed.routeDecision?.profile && evidence.reasoningEffort
         ? orderedPlacementKey(placementPrincipal, routed.routeDecision.profile.id, evidence.reasoningEffort, lane) : undefined;
       logCtx.orderedAffinityKey = routed.routeDecision?.profile && evidence.reasoningEffort
@@ -1096,9 +1097,9 @@ export async function prepareResponsesRequest(
     }
     if (err instanceof ComboRouteRefusal) return err.response();
     if (err instanceof NoEligiblePolicyCandidateError) {
-      // Persist the evaluation trace (per-candidate exclusions + the
-      // no-eligible reason) so failed policy requests stay auditable.
+      // Preserve the typed failure for the owning Handler; fallback policy consumes it upstream.
       logCtx.routeDecision = err.trace;
+      throw err;
     }
     return formatErrorResponse(404, "invalid_request_error", err instanceof Error ? err.message : String(err));
   }
