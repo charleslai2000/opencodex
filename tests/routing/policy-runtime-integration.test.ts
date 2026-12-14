@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,6 +17,9 @@ import { clearPolicyAffinity, orderedAffinityKey, orderedPlacementKey, lookupOrd
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { createServerTracker } from "../helpers/leftover-servers";
+import { installIsolatedCodexHome } from "../helpers/isolated-codex-home";
+import { startServer } from "../../src/server";
+import * as proxyEnv from "../../src/lib/proxy-env";
 
 let home = "";
 let oldHome: string | undefined;
@@ -181,6 +184,47 @@ function presetFixture(name: NonNullable<OcxConfig["routingPreset"]>,
 }
 
 describe("Policy runtime real Handler integration", () => {
+  test("startServer publishes the OpenAI preset runtime before serving the fallback route", async () => {
+    const codexHome = installIsolatedCodexHome("ocx-policy-preset-startup-codex-");
+    saveCodexAccountCredential("pool-a", {
+      accessToken: "fixture-pool-access", refreshToken: "fixture-pool-refresh",
+      expiresAt: Date.now() + 3_600_000, chatgptAccountId: "fixture-account",
+    });
+    const cfg = { ...presetConfig("openai"), hostname: "127.0.0.1" };
+    saveConfig(cfg);
+    const calls: Wire[] = [];
+    const outbound = spyOn(proxyEnv, "configuredOutboundFetch").mockImplementation(async (input, init) => {
+      const request = new Request(input, init);
+      if (request.url !== openRouterUrl && request.url !== deepSeekUrl) {
+        throw new Error(`unexpected startup transport destination: ${request.url}`);
+      }
+      const { model, stream, reasoning_effort, reasoning } = await request.json() as Wire;
+      const call = { url: request.url, model, stream, reasoning_effort, reasoning };
+      calls.push(call);
+      return calls.length === 1
+        ? Response.json({ error: { type: "server_error", code: "service_unavailable", message: "temporarily unavailable" } }, { status: 503 })
+        : chatSuccess(call.model);
+    });
+    const server = startServer(0);
+    try {
+      const response = await originalFetch(new URL("/v1/chat/completions", server.url), {
+        method: "POST",
+        headers: { "content-type": "application/json", "session-id": "startup-session", "x-opencodex-api-key": "fixture-client" },
+        body: JSON.stringify({ model: "bot", reasoning_effort: "medium", stream: true, messages: [{ role: "user", content: "hi" }] }),
+      });
+      const body = await response.text();
+      expect(response.status, body).toBe(200);
+      expect(calls).toEqual([
+        { url: openRouterUrl, model: openRouterAccountPresetWireModel, stream: true, reasoning_effort: "medium" },
+        { url: deepSeekUrl, model: "deepseek-flash", stream: true, reasoning_effort: "high" },
+      ]);
+    } finally {
+      await server.stop(true);
+      outbound.mockRestore();
+      codexHome.restore();
+    }
+  });
+
   test("OpenAI preset bot/medium falls back from OpenRouter to DeepSeek and stays sticky", async () => {
     const { calls, send, key } = presetFixture("openai", (call, index) => index === 1
       ? Response.json({ error: { type: "server_error", code: "service_unavailable", message: "temporarily unavailable" } }, { status: 503 })
