@@ -12,13 +12,14 @@ import { handleManagementAPI } from "../../src/server/management-api";
 import { ManagementRequest } from "../helpers/management-auth";
 import type { RequestLogContext } from "../../src/server/request-log";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
-import { createRoutingRuntime, installRoutingRuntimeForConfig } from "../../src/routing/runtime-snapshot";
+import { createRoutingRuntime, installRoutingRuntimeForConfig, routingRuntimeSnapshotForConfig } from "../../src/routing/runtime-snapshot";
 import { clearPolicyAffinity, orderedAffinityKey, orderedPlacementKey, lookupOrderedAffinity, policyAffinityKey, lookupPolicyAffinity } from "../../src/routing/session-affinity";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { createServerTracker } from "../helpers/leftover-servers";
 import { installIsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { startServer } from "../../src/server";
+import { applyRoutingPreset, type RoutingPresetName } from "../../src/routing/presets";
 import * as proxyEnv from "../../src/lib/proxy-env";
 
 let home = "";
@@ -157,7 +158,7 @@ function handlerFixture(cfg: OcxConfig, reply: (call: Wire, index: number, signa
   return { calls, send, start, key, principal, cfg };
 }
 
-function presetConfig(name: OcxConfig["routingPreset"]): OcxConfig {
+function presetConfig(name: RoutingPresetName): OcxConfig {
   const providers: OcxConfig["providers"] = {
     openai: { adapter: "openai-responses", authMode: "forward", codexAccountMode: "pool", baseUrl: "https://chatgpt.com/backend-api/codex", models: ["gpt-6-luna", "gpt-6.1-sol"] },
     openrouter: { adapter: "openai-chat", baseUrl: "https://openrouter.ai/api/v1", apiKey: "fixture-router" },
@@ -166,15 +167,15 @@ function presetConfig(name: OcxConfig["routingPreset"]): OcxConfig {
   if (name === "openai-api") providers["openai-apikey"] = {
     adapter: "openai-responses", baseUrl: "https://api.openai.com/v1", apiKey: "fixture-openai", models: ["gpt-6-luna", "gpt-6.1-sol"],
   };
-  return {
-    hostname: "fixture.invalid", port: 0, defaultProvider: "openai", routingPreset: name,
+  return applyRoutingPreset({
+    hostname: "fixture.invalid", port: 0, defaultProvider: "openai",
     apiKeys: [{ id: "fixture", name: "fixture", key: "fixture-client", createdAt: new Date().toISOString() }],
     codexAccounts: [{ id: "pool-a", email: "pool@example.test", isMain: false, chatgptAccountId: "fixture-account" }],
     activeCodexAccountId: "pool-a", providers,
-  };
+  }, name);
 }
 
-function presetFixture(name: NonNullable<OcxConfig["routingPreset"]>,
+function presetFixture(name: RoutingPresetName,
   reply: (call: Wire, index: number, signal: AbortSignal) => Response | Promise<Response>) {
   saveCodexAccountCredential("pool-a", {
     accessToken: "fixture-pool-access", refreshToken: "fixture-pool-refresh",
@@ -470,4 +471,109 @@ describe("Policy runtime real Handler integration", () => {
       expect(lookupPolicyAffinity(policyAffinityKey(undefined, "fast", "failure-session")!)).toBeUndefined();
     } finally { await server.stop(true); mock.server.stop(true); }
   });
+
+  test("ordered fallback skips duplicate physical destinations and invalid redirects until a legal candidate serves", async () => {
+    const cfg: OcxConfig = {
+      hostname: "fixture.invalid", port: 0, defaultProvider: "a",
+      apiKeys: [{ id: "fixture", name: "fixture", key: "fixture-client", createdAt: new Date().toISOString() }],
+      blockedModelRedirects: {
+        "b/beta": "a/alpha",
+        "c/gamma": "remote/remote-model",
+        "remote/remote-model": "c/gamma",
+      },
+      providers: {
+        a: { adapter: "openai-chat", baseUrl: "https://alpha.invalid/v1", apiKey: "fixture-alpha", models: ["alpha"] },
+        b: { adapter: "openai-chat", baseUrl: "https://beta.invalid/v1", apiKey: "fixture-beta", models: ["beta"] },
+        c: { adapter: "openai-chat", baseUrl: "https://gamma.invalid/v1", apiKey: "fixture-gamma", models: ["gamma"] },
+        d: { adapter: "openai-chat", baseUrl: "https://delta.invalid/v1", apiKey: "fixture-delta", models: ["delta"] },
+        remote: { adapter: "openai-chat", baseUrl: "https://remote.invalid/v1", apiKey: "fixture-remote", models: ["remote-model"] },
+      },
+      routingProfiles: {
+        pair: {
+          alias: "pair",
+          routes: { medium: [
+            { candidates: [{ provider: "a", model: "alpha" }] },
+            { candidates: [{ provider: "b", model: "beta" }] },
+            { candidates: [{ provider: "c", model: "gamma" }] },
+            { candidates: [{ provider: "d", model: "delta" }] },
+          ] },
+          unknownEvidence: { capability: "allow", health: "penalize", quota: "penalize", cost: "penalize" },
+        },
+      },
+    };
+    let deltaCalls = 0;
+    const { calls, send, start } = handlerFixture(cfg, call => {
+      if (call.model === "alpha") return Response.json({ error: { type: "server_error", message: "temporary" } }, { status: 503 });
+      if (call.model === "delta") {
+        deltaCalls += 1;
+        return deltaCalls === 1
+          ? successfulWire(call)
+          : Response.json({ error: { type: "server_error", message: "temporary" } }, { status: 503 });
+      }
+      return successfulWire(call);
+    });
+    await send("policy/pair", "medium", { session: "ordered-skip-redirects-1" });
+    expect(calls.map(call => call.model)).toEqual(["alpha", "delta"]);
+    const beforeFailure = calls.length;
+    const { response } = await start("policy/pair", "medium", { session: "ordered-skip-redirects-2" });
+    expect(response.status).toBe(503);
+    await response.text();
+    expect(calls.slice(beforeFailure).map(call => call.model)).toEqual(["alpha", "delta"]);
+    expect(calls.some(call => call.model === "beta" || call.model === "gamma" || call.model === "remote-model")).toBe(false);
+  });
+
+  test("persistence failure restores live config and leaves the old runtime snapshot serving", async () => {
+    const cfg: OcxConfig = {
+      hostname: "fixture.invalid", port: 0, defaultProvider: "a",
+      apiKeys: [{ id: "fixture", name: "fixture", key: "fixture-client", createdAt: new Date().toISOString() }],
+      providers: {
+        a: { adapter: "openai-chat", baseUrl: "https://alpha.invalid/v1", apiKey: "fixture-alpha", models: ["alpha"] },
+        b: { adapter: "openai-chat", baseUrl: "https://beta.invalid/v1", apiKey: "fixture-beta", models: ["beta"] },
+      },
+      routingProfiles: { fast: { alias: "fast", candidates: [{ provider: "a", model: "alpha" }] } },
+    };
+    const { calls, send } = handlerFixture(cfg, call => successfulWire(call));
+    const beforeFingerprint = routingRuntimeSnapshotForConfig(cfg)!.routingFingerprint;
+    let fingerprintDuringPersist = "";
+    const deps = {
+      saveConfigPreservingClaudeCode: () => {
+        fingerprintDuringPersist = routingRuntimeSnapshotForConfig(cfg)!.routingFingerprint;
+        throw new Error("disk full");
+      },
+    };
+    const update = new ManagementRequest("http://localhost/api/routing-profiles", {
+      method: "PUT", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: "fast", mode: "update", profile: { alias: "fast", candidates: [{ provider: "b", model: "beta" }] } }),
+    });
+    const response = await handleManagementAPI(update, new URL(update.url), cfg, deps);
+    expect(response?.status).toBe(500);
+    expect(await response!.json()).toMatchObject({ error: { code: "routing_profile_persist_failed" } });
+    expect(fingerprintDuringPersist).toBe(beforeFingerprint);
+    expect(routingRuntimeSnapshotForConfig(cfg)!.routingFingerprint).toBe(beforeFingerprint);
+    expect(cfg.routingProfiles?.fast?.candidates).toEqual([{ provider: "a", model: "alpha" }]);
+    await send("policy/fast", "medium", { session: "persistence-failure-session" });
+    expect(calls.slice(-1)).toEqual([{ url: "https://alpha.invalid/v1/chat/completions", model: "alpha", stream: true, reasoning_effort: "medium" }]);
+  });
+
+  test("preset-managed profiles reject Profile PUT and keep the published preset runtime", async () => {
+    const { calls, send, cfg } = presetFixture("openai", call => successfulWire(call));
+    const beforeFingerprint = routingRuntimeSnapshotForConfig(cfg)!.routingFingerprint;
+    const deps = {
+      saveConfigPreservingClaudeCode: () => { throw new Error("must not persist a preset profile through the profile API"); },
+    };
+    const update = new ManagementRequest("http://localhost/api/routing-profiles", {
+      method: "PUT", headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "lead", mode: "update",
+        profile: { alias: "lead", routes: { low: [{ candidates: [{ provider: "openai", model: "gpt-6.1-sol" }] }] } },
+      }),
+    });
+    const response = await handleManagementAPI(update, new URL(update.url), cfg, deps);
+    expect(response?.status).toBe(409);
+    expect(await response!.json()).toMatchObject({ error: { code: "preset_managed_profile" } });
+    expect(routingRuntimeSnapshotForConfig(cfg)!.routingFingerprint).toBe(beforeFingerprint);
+    await send("lead", "low", { session: "preset-profile-put-session" });
+    expect(calls.slice(-1)).toEqual([{ url: "https://chatgpt.com/backend-api/codex/responses", model: "gpt-6-luna", stream: true, reasoning: { effort: "low", summary: "auto" } }]);
+  });
+
 });

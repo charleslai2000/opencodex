@@ -42,9 +42,10 @@ export function evidenceFromBody(body: unknown, reasoningEffort?: string): Polic
     ? record.reasoning_effort
     : record.reasoning && typeof record.reasoning === "object" && typeof (record.reasoning as Record<string, unknown>).effort === "string"
       ? (record.reasoning as Record<string, unknown>).effort as string : undefined;
+  const effort = reasoningEffort ?? bodyEffort;
   return {
     ...(tools ? { toolsRequired: true } : {}),
     ...(image ? { imageInputRequired: true } : {}),
-    ...(bodyEffort ? { reasoningEffort: bodyEffort } : reasoningEffort ? { reasoningEffort } : {}),
+    ...(effort ? { reasoningEffort: effort } : {}),
   };
 }

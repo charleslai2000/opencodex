@@ -96,7 +96,7 @@ import {
   assertRouteAllowedByScope,
   resolveAdmissionModelScope,
 } from "./admission-model-scope";
-import { contextPrincipalIdOf } from "./auth-cors";
+import { contextPrincipalIdOf, routingPlacementPrincipalIdOf } from "./auth-cors";
 import type { DataPlaneAdmission } from "./auth-cors";
 import { bridgedConversationScope } from "./responses/shadow-follow-conversation";
 import { tryClaimNativeMainProfileForTurn } from "../codex/native-main-admission";
@@ -311,10 +311,20 @@ async function handleChatCompletionsWithBudget(
   try {
     const sessionLane = getOrAllocateRequestSessionLane(req);
     const principal = contextPrincipalIdOf(logIds?.admission);
+    const placementPrincipal = routingPlacementPrincipalIdOf(logIds?.admission);
     requestRoutingTurnContext = (await import("../routing/runtime-snapshot")).routingTurnContextForConfig(config);
-    const requestEvidence = evidenceFromBody(chatBody);
+    const requestEvidence = evidenceFromBody(
+      chatBody,
+      effortRow?.effort ?? (typeof chatBody.reasoning_effort === "string" ? chatBody.reasoning_effort : undefined),
+    );
     const logicalEffort = requestEvidence.reasoningEffort;
-    const route = routeModel(config, chatBody.model as string, requestEvidence, { principal, placementPrincipal: principal, sessionLane }, requestRoutingTurnContext);
+    const route = routeModel(
+      config,
+      chatBody.model as string,
+      requestEvidence,
+      { principal, placementPrincipal, sessionLane },
+      requestRoutingTurnContext,
+    );
     // Preserve the routed destination for Go recognition, then settle the wire before
     // deriving protocol-scoped affinity. Recognition must not inspect the flipped adapter.
     const routedProvider = route.provider;
@@ -347,9 +357,9 @@ async function handleChatCompletionsWithBudget(
     if (route.routeReason === "model-alias" || route.modelId !== requestedModel && requestedModel.includes("/")) logCtx.requestedAlias = requestedModel;
     logCtx.provider = route.providerName;
     logCtx.routeDecision = route.routeDecision;
-    if (route.orderedRoute && principal && route.routeDecision?.profile) {
-      if (logicalEffort) {
-        logCtx.orderedPlacementKey = orderedPlacementKey(principal, route.routeDecision.profile.id, logicalEffort, sessionLane);
+    if (route.orderedRoute && route.routeDecision?.profile) {
+      if (logicalEffort && placementPrincipal) {
+        logCtx.orderedPlacementKey = orderedPlacementKey(placementPrincipal, route.routeDecision.profile.id, logicalEffort, sessionLane);
         logCtx.orderedAffinityKey = orderedAffinityKey(principal, route.routeDecision.profile.id, logicalEffort, sessionLane);
         const selected = route.routeDecision.candidates[route.routeDecision.selected.candidateIndex];
         if (selected?.stepIndex !== undefined && selected.candidateIndex !== undefined && selected.upstreamEffort) {

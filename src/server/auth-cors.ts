@@ -4,7 +4,7 @@ import { transientRetryOn5xxPolicyConfigError } from "../config/load-degrade";
 import { providerRelativeSendPathConfigError } from "../config/provider-relative-send-path";
 import { isConcreteCodexDaybreakModelId } from "../providers/model-discovery-limits";
 import { contextTierRecordConfigError, modelCapabilitiesConfigError, providerInputModalitiesConfigError } from "../config/provider-validation";
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { initialModelSelection } from "../providers/initial-model-selection";
 import { extractAccountId } from "../oauth/chatgpt";
 import { formatErrorResponse } from "../bridge";
@@ -502,9 +502,17 @@ function mintContextPrincipal(kind: string, keyId: string, credential: string): 
     .digest("hex");
 }
 
+/** Stable, routing-only pseudonym; never use this for context/session ownership. */
+function mintRoutingPlacementPrincipal(kind: string, keyId: string, credential: string): string {
+  return createHash("sha256")
+    .update("opencodex:routing-placement:v1\0")
+    .update(kind).update("\0").update(keyId).update("\0").update(credential)
+    .digest("hex");
+}
+
 export type DataPlaneAdmission = (
-  | { kind: "configured"; keyId: string; source: DataPlaneAdmissionSource; contextPrincipalId?: string }
-  | { kind: "environment"; source: DataPlaneAdmissionSource; contextPrincipalId?: string }
+  | { kind: "configured"; keyId: string; source: DataPlaneAdmissionSource; contextPrincipalId?: string; routingPlacementPrincipalId?: string }
+  | { kind: "environment"; source: DataPlaneAdmissionSource; contextPrincipalId?: string; routingPlacementPrincipalId?: string }
   | { kind: "loopback"; source: "loopback" }
 ) & { readonly callerPolicy?: import("../types/admission-policy").CapturedAdmissionPolicy };
 
@@ -526,16 +534,16 @@ export function resolveDataPlaneAdmissionSecret(
   const actual = token.trim();
   if (!actual) return null;
   if (!options.linkIngress && secretEquals(actual, configuredApiAuthToken(config))) {
-    return { kind: "environment", source, contextPrincipalId: mintContextPrincipal("environment", "", actual) };
+    return { kind: "environment", source, contextPrincipalId: mintContextPrincipal("environment", "", actual), routingPlacementPrincipalId: mintRoutingPlacementPrincipal("environment", "", actual) };
   }
   for (const k of config.apiKeys ?? []) {
     if (options.linkIngress && !options.linkIngress.has(k.id)) continue;
     if (secretEquals(actual, k.key)) {
-      return { kind: "configured", keyId: k.id, source, contextPrincipalId: mintContextPrincipal("configured", k.id, actual) };
+      return { kind: "configured", keyId: k.id, source, contextPrincipalId: mintContextPrincipal("configured", k.id, actual), routingPlacementPrincipalId: mintRoutingPlacementPrincipal("configured", k.id, actual) };
     }
     const pending = k.pendingRotation;
     if (pending && Date.parse(pending.expiresAt) > Date.now() && secretEquals(actual, pending.key)) {
-      return { kind: "configured", keyId: k.id, source, contextPrincipalId: mintContextPrincipal("configured", k.id, pending.key) };
+      return { kind: "configured", keyId: k.id, source, contextPrincipalId: mintContextPrincipal("configured", k.id, pending.key), routingPlacementPrincipalId: mintRoutingPlacementPrincipal("configured", k.id, pending.key) };
     }
   }
   return null;
@@ -556,6 +564,11 @@ function canonicalHubManagementOrigin(value: unknown): string | null {
 /** The principal an authenticated admission belongs to, or undefined for loopback. */
 export function contextPrincipalIdOf(admission: DataPlaneAdmission | undefined): string | undefined {
   return admission && "contextPrincipalId" in admission ? admission.contextPrincipalId : undefined;
+}
+
+/** Routing placement identity is deliberately independent from context ownership. */
+export function routingPlacementPrincipalIdOf(admission: DataPlaneAdmission | undefined): string | undefined {
+  return admission && "routingPlacementPrincipalId" in admission ? admission.routingPlacementPrincipalId : undefined;
 }
 
 /**

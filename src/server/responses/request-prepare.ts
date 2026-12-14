@@ -55,7 +55,7 @@ import {
   fillHermesLogConversationFallback, nativeLogConversationIdFromHeaders, sessionIdHeaderFromRequest,
   promotePromptCacheKeySession, reasoningReplayConversationIdFromResponsesRequest,
 } from "../request-log-conversation";
-import { contextPrincipalIdOf, resolveContextPrincipal } from "../auth-cors";
+import { contextPrincipalIdOf, resolveContextPrincipal, routingPlacementPrincipalIdOf } from "../auth-cors";
 import { getOrAllocateRequestSessionLane } from "../request-log-conversation";
 import { applyOrderedUpstreamEffort, installPolicySelectionAffinity } from "./policy-affinity-hooks";
 import { responseTurnMembership } from "./turn-membership";
@@ -789,7 +789,7 @@ export async function prepareResponsesRequest(
   };
   const routeSelector = (selector: string): RouteResult => {
     const principal = contextPrincipalIdOf(options.admission);
-    const placementPrincipal = principal;
+    const placementPrincipal = routingPlacementPrincipalIdOf(options.admission);
     const lane = getOrAllocateRequestSessionLane(req);
     const evidence = routeEvidence(options, parsed);
     const routed = pinnedComboContinuation(selector) ?? routeModel(config, selector, evidence, { principal, placementPrincipal, sessionLane: lane }, options.routingTurnContext);

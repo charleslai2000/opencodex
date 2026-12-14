@@ -44,6 +44,7 @@ export interface HealthzIdentity {
   role?: unknown;
   restartCapability?: unknown;
   providerReloadCapability?: unknown;
+  routingReloadCapability?: unknown;
   asideSyncCapability?: unknown;
   guiPairCapability?: unknown;
   /** Present on a package-tree-fenced 503: the version on disk an in-place respawn will run. */

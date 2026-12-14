@@ -3,7 +3,7 @@ import { routeModel } from "../../src/router";
 import { routingProfileIssues, getRoutingProfile } from "../../src/routing/profile";
 import { evaluatePolicyProfile } from "../../src/routing/evaluator";
 import { selectOrderedRouteCandidate, type OrderedRoutePlan } from "../../src/routing/ordered-route";
-import { compileRoutingPreset } from "../../src/routing/presets";
+import { applyRoutingPreset, compileRoutingPreset } from "../../src/routing/presets";
 import { buildRoutingRuntimeSnapshot, createTurnRoutingContext } from "../../src/routing/runtime-snapshot";
 import { clearPolicyAffinity, orderedPlacementKey } from "../../src/routing/session-affinity";
 import type { OcxConfig } from "../../src/types";
@@ -48,14 +48,16 @@ describe("ordered policy routes", () => {
     expect(compileRoutingPreset("openai-api").lead?.routes?.low?.[0]?.candidates[0]?.provider).toBe("openai-apikey");
   });
 
-  test("runtime snapshot compiles preset profiles and provider metadata into an immutable turn config", () => {
+  test("runtime snapshot validates persisted preset profiles and projects immutable turn config", () => {
     const base = config(undefined as never, { routingProfiles: {}, routingPreset: "openai", providers: {
       openai: { adapter: "openai-responses", models: ["gpt-6-luna", "gpt-6.1-sol"] },
       openrouter: { adapter: "openai-chat", baseUrl: "https://openrouter.example/v1", apiKey: "k" },
       deepseek: { adapter: "openai-chat", baseUrl: "https://deepseek.example/v1", apiKey: "k", models: ["deepseek-flash"] },
     } } as Partial<OcxConfig>);
-    const snapshot = buildRoutingRuntimeSnapshot(base);
-    const turn = createTurnRoutingContext(base, snapshot);
+    expect(() => buildRoutingRuntimeSnapshot(base)).toThrow(/required routing profile lead/);
+    const persisted = applyRoutingPreset(base, "openai");
+    const snapshot = buildRoutingRuntimeSnapshot(persisted);
+    const turn = createTurnRoutingContext(persisted, snapshot);
     expect(turn.config.routingProfiles?.lead?.routes?.medium?.[0]?.candidates[0]).toMatchObject({ provider: "openai", model: "gpt-6-luna" });
     expect(turn.config.providers.openrouter?.models).toContain("@preset/lstack-ling-3-0-flash");
     expect(snapshot.logicalCatalog.map(row => row.id)).toEqual(["lead", "bot", "worker", "expert"]);

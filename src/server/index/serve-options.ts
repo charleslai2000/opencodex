@@ -1,10 +1,6 @@
 import { messagesUnknownEndpointMessage } from "../../lib/messages-error-body";
 import type { Server, ServerWebSocket } from "bun";
-import {
-  claudeInterceptRouteAllowed,
-  trustedLoopbackForIngress,
-  type ServeOptionsContext,
-} from "./serve-contract";
+import { claudeInterceptRouteAllowed, trustedLoopbackForIngress, type ServeOptionsContext } from "./serve-contract";
 import { modelAliasIdPromoter } from "./model-alias-id";
 import { localShadowFollowScope } from "../responses/shadow-follow-conversation";
 import { isLinkManagementPath } from "../../link/management-routes";
@@ -188,14 +184,12 @@ import {
   createLocalAttestationProof,
 } from "../../lib/local-management-attestation";
 import { SYSTEM_RESTART_CAPABILITY_VERSION } from "../../lib/system-restart-contract";
+import { routingCatalogRows } from "./routing-catalog-rows";
 import { LOCAL_MANAGEMENT_NONCE_HEADER } from "../../lib/local-management-capability";
 import { LOCAL_PROVIDER_RELOAD_CAPABILITY_VERSION } from "../../lib/local-provider-reload-contract";
+import { LOCAL_ROUTING_RELOAD_CAPABILITY_VERSION } from "../../lib/local-routing-reload-contract";
 import { LOCAL_ASIDE_SYNC_CAPABILITY_VERSION } from "../../lib/local-aside-sync-contract";
-import {
-  GUI_PAIR_CAPABILITY_VERSION,
-  GUI_PAIR_PATH,
-  DESKTOP_GUI_PAIR_PATH,
-} from "../../lib/gui-pair-capability";
+import { GUI_PAIR_CAPABILITY_VERSION, GUI_PAIR_PATH, DESKTOP_GUI_PAIR_PATH } from "../../lib/gui-pair-capability";
 import {
   GuiPairingGrantRateLimitError,
   consumeGuiPairingGrant,
@@ -627,6 +621,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           port: healthPort,
           restartCapability: SYSTEM_RESTART_CAPABILITY_VERSION,
           providerReloadCapability: LOCAL_PROVIDER_RELOAD_CAPABILITY_VERSION,
+          routingReloadCapability: LOCAL_ROUTING_RELOAD_CAPABILITY_VERSION,
           asideSyncCapability: LOCAL_ASIDE_SYNC_CAPABILITY_VERSION,
           guiPairCapability: GUI_PAIR_CAPABILITY_VERSION,
         }, 200, req, policy);
@@ -1249,16 +1244,9 @@ export function createServeOptions(ctx: ServeOptionsContext) {
             effortRowKnownIds,
           ));
         });
-        const { routingRuntimeSnapshotForConfig } = await import("../../routing/runtime-snapshot");
-        const catalogConfig = { ...config, routingProfiles: { ...(routingRuntimeSnapshotForConfig(config)?.routingProfiles ?? config.routingProfiles ?? {}) } };
-        const { logicalModelCatalogRows } = await import("../../routing/presets");
-        const logicalRows = logicalModelCatalogRows(catalogConfig);
+        const logicalRows = routingCatalogRows(config, listAllows);
         const data = [
-          ...logicalRows.filter(row => {
-            const routes = catalogConfig.routingProfiles?.[row.id]?.routes;
-            const targets = Object.values(routes ?? {}).flatMap(steps => steps.flatMap(step => step.candidates));
-            return targets.length > 0 && targets.every(target => listAllows(target.provider, target.model));
-          }),
+          ...logicalRows,
           ...visibleNatives
             .filter(id => listAllows(OPENAI_CODEX_PROVIDER_ID, id))
             .flatMap(id => expandedNativeModelRow(id)),

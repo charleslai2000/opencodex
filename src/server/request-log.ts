@@ -5,6 +5,7 @@ import { daybreakProgramFields, observeDaybreakProgram, type DaybreakProgramFiel
 import { anthropicAccountTagField, stampApiKeyAccountLabel, usesApiKeyAccount } from "../providers/label";
 import { finalizeProviderCacheAffinity } from "./request-log-cache-affinity";
 import { aggregateAttemptUsage } from "./request-log-attempt-usage";
+import type { OrderedPlacementLogFields, PolicyAffinityLogFields } from "./request-log-routing-fields";
 export { aggregateAttemptUsage } from "./request-log-attempt-usage";
 
 import { attemptAccountChanged, sealRequestAttemptIdentity } from "./request-log-account-rotation";
@@ -128,7 +129,7 @@ export function cacheDiagnosticsObserving(): boolean {
   return cacheDiagnosticHooks()?.enabled() === true;
 }
 
-export interface RequestLogContext extends DaybreakProgramFields, UpstreamErrorDiagnostics, LinkRequestLogCarrier, RequestBodyLogContext, CommittedComboLogFields {
+export interface RequestLogContext extends DaybreakProgramFields, UpstreamErrorDiagnostics, LinkRequestLogCarrier, RequestBodyLogContext, CommittedComboLogFields, PolicyAffinityLogFields {
   model: string;
   provider: string;
   client?: UsageClient;
@@ -145,12 +146,6 @@ export interface RequestLogContext extends DaybreakProgramFields, UpstreamErrorD
   logicalRequestId?: string;
   /** Process-local privacy-bounded cache diagnostic; never persisted with request logs. */
   cacheDiagnosticDraft?: CacheDiagnosticDraft;
-  /** Internal, request-lifetime routing affinity only; excluded from all serialized entries. */
-  policyAffinityKey?: string;
-  policyAffinityTarget?: { provider: string; model: string };
-  orderedPlacementKey?: string;
-  orderedAffinityKey?: string;
-  orderedAffinityTarget?: { stepIndex: number; candidateIndex: number; provider: string; model: string; upstreamEffort: string };
   /**
    * Internal live reference to this request's execution budget; omitted from RequestLogEntry and
    * JSONL. Read at final-log time so the row reports the budget's FINAL state rather than a
@@ -345,7 +340,7 @@ export function rebindCacheDiagnosticBody(
   cacheDiagnosticHooks()?.rebind(body, draft);
 }
 
-export interface RequestLogEntry extends DaybreakProgramFields, UpstreamErrorDiagnostics, LinkRequestLogCarrier, RequestBodyEntryField {
+export interface RequestLogEntry extends DaybreakProgramFields, UpstreamErrorDiagnostics, LinkRequestLogCarrier, RequestBodyEntryField, OrderedPlacementLogFields {
   requestId: string;
   client?: UsageClient;
   clientName?: string;
@@ -379,10 +374,6 @@ export interface RequestLogEntry extends DaybreakProgramFields, UpstreamErrorDia
   accountLogLabel?: string;
   /** Anthropic pool account of `provider` (#8383): its p-label, beside the unchanged `accountLogLabel`. */
   accountTag?: `p${string}`;
-  /** Request-local placement metadata, never persisted in usage.jsonl. */
-  orderedPlacementKey?: string;
-  orderedAffinityKey?: string;
-  orderedAffinityTarget?: { stepIndex: number; candidateIndex: number; provider: string; model: string; upstreamEffort: string };
   /** Best-effort chat/session correlation for Logs grouping (#330). */
   conversationId?: string;
   requestedModel?: string;

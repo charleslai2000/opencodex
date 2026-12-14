@@ -18,7 +18,7 @@ import { evidenceFromBody } from "../../routing/request-evidence";
 
 /** Policy-routing evidence. The direct lane's settings-only body has no conversation to scan. */
 export function routeEvidence(options: Pick<HandleResponsesOptions, "directRequest">, parsed: OcxParsedRequest): PolicyRequestEvidence {
-  return options.directRequest?.evidence ?? evidenceFromBody(parsed._rawBody);
+  return options.directRequest?.evidence ?? evidenceFromBody(parsed._rawBody, parsed.options.reasoning);
 }
 
 /**

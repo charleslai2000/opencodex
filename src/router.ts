@@ -565,13 +565,30 @@ function routeModelInternal(
       routedProviderConfig,
     });
     const affinityKey = policyAffinityKey(affinityContext?.principal, policyId, affinityContext?.sessionLane);
+    const placementKey = policyAffinityKey(
+      affinityContext?.placementPrincipal ?? affinityContext?.principal,
+      policyId,
+      affinityContext?.sessionLane,
+    );
     const bound = affinityKey ? lookupPolicyAffinity(affinityKey, now) : undefined;
     // Ordinary Policy delegates Effort semantics to its existing adapter and
     // fallback path. Keep explicit profile.require evidence, but do not treat
     // the caller's live Effort as a hard candidate-admission requirement.
     const { reasoningEffort: _ordinaryEffort, ...ordinaryPolicyEvidence } = policyEvidence ?? {};
-    const evaluation = evaluatePolicyProfile(routingConfig, policyId, ordinaryPolicyEvidence, candidateEvidence, now, bound);
-    if (bound && affinityKey) forgetPolicyAffinity(affinityKey);
+    const evaluationPolicyEvidence = activeProfile.candidates.some(candidate => candidate.efforts !== undefined)
+      ? policyEvidence ?? {}
+      : ordinaryPolicyEvidence;
+    const evaluation = evaluatePolicyProfile(
+      routingConfig,
+      policyId,
+      evaluationPolicyEvidence,
+      candidateEvidence,
+      now,
+      bound,
+      bound ? "affinity-invalidated" : undefined,
+      placementKey,
+    );
+    if (bound && evaluation.trace.selected.reason === "affinity-invalidated" && affinityKey) forgetPolicyAffinity(affinityKey);
     if (evaluation.selectedIndex === null || !evaluation.candidates[evaluation.selectedIndex]?.eligible) {
       throw new NoEligiblePolicyCandidateError(policyId, evaluation.trace);
     }
@@ -586,7 +603,7 @@ function routeModelInternal(
       return {
       ...routed,
       routeKind: "policy" as const,
-      routeReason: routed.routeReason === "blocked-model-redirect" ? "blocked-model-redirect" : "policy-selected",
+      routeReason: routed.routeReason === "blocked-model-redirect" ? "blocked-model-redirect" : evaluation.trace.selected.reason,
       policyEligibility: new Set(evaluation.candidates
         .filter(candidate => candidate.eligible)
         .map(candidate => candidate.provider + "\u0000" + candidate.model)),

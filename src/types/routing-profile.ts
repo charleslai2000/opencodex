@@ -5,6 +5,10 @@ export type OcxRoutingUnknownEvidenceMode = "allow" | "penalize" | "exclude";
 export interface OcxRoutingProfileCandidate {
   provider: string;
   model: string;
+  /** Effort rungs this candidate can serve when a profile routes by effort. */
+  efforts?: string[];
+  /** Replicas sharing a group are placed by HRW after normal eligibility ranking. */
+  replicaGroup?: string;
 }
 
 /** Candidate-local effort sent through the normal provider wire-effort mapper. */

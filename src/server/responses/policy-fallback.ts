@@ -9,7 +9,7 @@ import { linkRequestSessionLane } from "../request-log-conversation";
 import type { OcxConfig } from "../../types";
 import type { RouteCandidateTrace, RouteDecisionTraceV1 } from "../../routing/trace";
 import { forgetOrderedAffinity } from "../../routing/session-affinity";
-import { orderedCandidateKey, selectOrderedRouteCandidate } from "../../routing/ordered-route";
+import { orderedCandidateKey } from "../../routing/ordered-route";
 import { rankCandidatesByHrw } from "../../routing/replica-placement";
 import { handleResponses as handleResponsesCore } from "./core";
 import { requestPacingOverloadResponse } from "./pacing-overload";
@@ -45,17 +45,22 @@ function orderedKey(candidate: RouteCandidateTrace): string {
 function orderedFallbackCandidates(scope: PolicyRequestScope, tried: ReadonlySet<string>, placementKey?: string): RouteCandidateTrace[] {
   const plan = scope.orderedPlan;
   const eligibility = scope.orderedEligibility;
-  if (!plan || !eligibility) return [];
-  const selected = selectOrderedRouteCandidate(plan,
-    candidate => eligibility.get(orderedCandidateKey(candidate)) === true,
-    tried,
-    rows => {
-      const ranked = placementKey ? rankCandidatesByHrw(placementKey, rows) : rows;
-      return ranked[0];
-    });
-  if (!selected) return [];
-  const row = scope.orderedCandidates?.find(candidate => candidate.stepIndex === selected.candidate.stepIndex && candidate.candidateIndex === selected.candidate.candidateIndex);
-  return row ? [row] : [];
+  const rows = scope.orderedCandidates;
+  if (!plan || !eligibility || !rows) return [];
+  const byKey = new Map(rows
+    .filter(row => row.stepIndex !== undefined && row.candidateIndex !== undefined)
+    .map(row => [orderedCandidateKey(row as RouteCandidateTrace & { stepIndex: number; candidateIndex: number }), row]));
+  const ordered: RouteCandidateTrace[] = [];
+  for (const step of plan.steps) {
+    const remaining = step.candidates
+      .filter(candidate => eligibility.get(orderedCandidateKey(candidate)) === true
+        && !tried.has(orderedCandidateKey(candidate)))
+      .map(candidate => byKey.get(orderedCandidateKey(candidate)))
+      .filter((row): row is RouteCandidateTrace => row !== undefined);
+    if (remaining.length === 0) continue;
+    ordered.push(...(placementKey ? rankCandidatesByHrw(placementKey, remaining) : remaining));
+  }
+  return ordered;
 }
 
 /**

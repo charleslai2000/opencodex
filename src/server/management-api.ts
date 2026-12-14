@@ -119,8 +119,8 @@ function pathInManagementNamespace(pathname: string, prefix: string, includeChil
 }
 
 /**
- * Routing-profile and Compatibility Lab handlers statically import the Lab module graph,
- * so mounting them eagerly would pull ~70 `src/lab/` modules into every management
+ * Routing-profile/reload and Compatibility Lab handlers statically import the Lab module
+ * graph, so mounting them eagerly would pull ~70 `src/lab/` modules into every management
  * request -- including installs that never opted into Lab. Loading them per namespace
  * keeps `management-api.ts` on the same footing as the three protected core files.
  *
@@ -128,7 +128,8 @@ function pathInManagementNamespace(pathname: string, prefix: string, includeChil
  * reached it. See devlog/_fin/260814_lab_core_decoupling/.
  */
 async function handleRoutingProfileRoutesOnDemand(ctx: ManagementContext): Promise<Response | null> {
-  if (!pathInManagementNamespace(ctx.url.pathname, "/api/routing-profiles")) return null;
+  if (!pathInManagementNamespace(ctx.url.pathname, "/api/routing-profiles")
+    && !pathInManagementNamespace(ctx.url.pathname, "/api/routing/reload")) return null;
   const { handleRoutingProfileRoutes } = await import("./management/routing-profile-routes");
   return handleRoutingProfileRoutes(ctx);
 }

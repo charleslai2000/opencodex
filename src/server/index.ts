@@ -54,10 +54,7 @@ import {
 import { activateResetCreditAutoRedeem } from "../codex/reset-credit-auto-redeem";
 import { registerCodexQuotaAutoRefreshWorker } from "../codex/quota-auto-refresh";
 import { registerAnthropicCooldownRecoveryProbeWorker } from "../providers/quota/anthropic-cooldown-recovery-worker";
-import {
-  reconcileLiveStateStores,
-  setLiveStateStoreConfig,
-} from "../lib/state-store-registrations";
+import { reconcileLiveStateStores, setLiveStateStoreConfig } from "../lib/state-store-registrations";
 import { startUserCostOverlayReconciler } from "../usage/user-cost-overlay-reconciler";
 import {
   configureAppOwnedMemoryBudget,
@@ -81,7 +78,6 @@ import { isCanonicalOpenAiForwardProvider, OPENAI_CODEX_PROVIDER_ID } from "../p
 import { providerCodexAccountMode } from "../providers/registry";
 import type { StorageCleanupPolicy } from "../types";
 import { MAIN_CODEX_ACCOUNT_ID } from "../codex/main-account";
-import { applyRoutingPreset } from "../routing/presets";
 import { createRoutingRuntime, installRoutingRuntimeForConfig } from "../routing/runtime-snapshot";
 export {
   clearThreadAccountMap,
@@ -234,10 +230,8 @@ function startServerWithSpendLedgerOwner(port: number | undefined, deps: StartSe
   // Reconcile disk-backed presets first: it replaces provider rows and must not undo
   // an in-memory wire upgrade when that upgrade's persistence is temporarily unavailable.
   reconcileOAuthProviders(startupConfig);
-  const migratedConfig = migrateStartupZaiResponses(migrateStartupXaiResponses(startupConfig));
-  const config = migratedConfig;
-  const routingRuntime = createRoutingRuntime(config);
-  installRoutingRuntimeForConfig(config, routingRuntime);
+  const config = migrateStartupZaiResponses(migrateStartupXaiResponses(startupConfig));
+  installRoutingRuntimeForConfig(config, createRoutingRuntime(config));
   warnPlaintextV2AgentMessagesStartup(config);
   warnAgentTaskRecoveryStartup(config);
   setLiveStateStoreConfig(config);

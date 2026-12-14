@@ -20,8 +20,26 @@ import { assemblePolicyCandidateEvidence } from "../../routing/compatibility/ass
 import { activateLab, labActivationRequired } from "../../lib/lab-activation";
 import { quotaEvidenceForCandidate } from "../../routing/quota";
 import { routedProviderConfig } from "../../router";
-import { deleteConfigTopLevelKey, saveConfigPreservingClaudeCode, getConfigDir } from "../../config";
-import { replaceRoutingRuntimeSnapshotForConfig } from "../../routing/runtime-snapshot";
+import {
+  deleteConfigTopLevelKey,
+  getConfigDir,
+  readConfigAdmissionSnapshot,
+  saveConfigPreservingClaudeCode,
+  withConfigMutationLockSync,
+} from "../../config";
+import {
+  buildRoutingRuntimeSnapshot,
+  buildRoutingRuntimeSnapshotFromRaw,
+  publishRoutingRuntimeSnapshotForConfig,
+  ROUTING_PRESET_PROFILE_IDS,
+  routingRuntimeSnapshotForConfig,
+  type RoutingRuntimeSnapshot,
+} from "../../routing/runtime-snapshot";
+import {
+  LOCAL_ROUTING_RELOAD_CONFIG_HASH_HEADER,
+  LOCAL_ROUTING_RELOAD_PATH,
+  LOCAL_ROUTING_RELOAD_STATE_PATH,
+} from "../../lib/local-routing-reload-contract";
 import { reconcileLiveStateStores } from "../../lib/state-store-registrations";
 import { isPlainRecord } from "./shared";
 import { readManagementJsonBody, rethrowManagementBodyTooLarge } from "./body";
@@ -29,6 +47,68 @@ import { jsonResponse } from "../auth-cors";
 import type { ManagementContext } from "./context";
 import type { OcxConfig, OcxRoutingProfileConfig } from "../../types";
 import { shadowCallTargetError } from "./shadow-call-validation";
+
+const PRESET_PROFILE_IDS: ReadonlySet<string> = new Set(ROUTING_PRESET_PROFILE_IDS);
+
+function isPresetManagedProfile(config: OcxConfig, id: string): boolean {
+  return Boolean(config.routingPreset) && PRESET_PROFILE_IDS.has(id);
+}
+
+function cloneConfigValue<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(item => cloneConfigValue(item)) as T;
+  if (value && typeof value === "object") {
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype === Object.prototype || prototype === null) {
+      const clone: Record<string, unknown> = {};
+      for (const [key, entry] of Object.entries(value as Record<string, unknown>)) clone[key] = cloneConfigValue(entry);
+      return clone as T;
+    }
+  }
+  return value;
+}
+
+function restoreConfigInPlace(config: OcxConfig, before: OcxConfig): void {
+  for (const key of Object.keys(config)) {
+    if (!Object.hasOwn(before, key)) delete (config as unknown as Record<string, unknown>)[key];
+  }
+  Object.assign(config, cloneConfigValue(before));
+}
+
+/** Validate and persist first; requests keep serving the previously published snapshot on failure. */
+function persistRoutingConfigTransaction(
+  config: OcxConfig,
+  deps: ManagementContext["deps"],
+  mutate: () => void,
+): RoutingRuntimeSnapshot {
+  const before = cloneConfigValue(config);
+  try {
+    mutate();
+    const nextSnapshot = buildRoutingRuntimeSnapshot(config);
+    (deps.saveConfigPreservingClaudeCode ?? saveConfigPreservingClaudeCode)(config);
+    publishRoutingRuntimeSnapshotForConfig(config, nextSnapshot);
+    return nextSnapshot;
+  } catch (error) {
+    restoreConfigInPlace(config, before);
+    throw error;
+  }
+}
+
+function applyPublishedRoutingProjection(config: OcxConfig, snapshot: RoutingRuntimeSnapshot): void {
+  if (snapshot.routingPreset) config.routingPreset = snapshot.routingPreset;
+  else delete config.routingPreset;
+  config.routingProfiles = structuredClone(snapshot.routingProfiles);
+  if (snapshot.openrouterRoutingMetadata && config.providers.openrouter) {
+    const base = config.providers.openrouter;
+    const projection = snapshot.openrouterRoutingMetadata;
+    base.models = [...new Set([...(base.models ?? []), ...(projection.models ?? [])])];
+    base.modelReasoningEfforts = { ...(base.modelReasoningEfforts ?? {}), ...(projection.modelReasoningEfforts ?? {}) };
+    base.modelReasoningEffortMap = { ...(base.modelReasoningEffortMap ?? {}), ...(projection.modelReasoningEffortMap ?? {}) };
+  }
+}
+
+function jsonString(error: unknown, fallback: string): string {
+  return error instanceof Error && error.message ? error.message : fallback;
+}
 
 function profileDto(config: Parameters<typeof getRoutingProfile>[0], id: string): Record<string, unknown> | null {
   const profile = getRoutingProfile(config, id);
@@ -227,6 +307,58 @@ function migrateProfileModelReferences(
 export async function handleRoutingProfileRoutes(ctx: ManagementContext): Promise<Response | null> {
   const { req, url, config, deps, convergeCodexCatalog, syncClaudeAgentDefsBestEffort } = ctx;
 
+  if (url.pathname === LOCAL_ROUTING_RELOAD_STATE_PATH && req.method === "GET") {
+    if (ctx.principal !== "local-routing-read-capability") {
+      return jsonResponse({ error: "routing reload capability required" }, 403, req, config);
+    }
+    const snapshot = routingRuntimeSnapshotForConfig(config);
+    if (!snapshot) return jsonResponse({ error: "routing snapshot unavailable" }, 503, req, config);
+    return jsonResponse({
+      pid: process.pid,
+      generation: snapshot.routingFingerprint,
+      routingFingerprint: snapshot.routingFingerprint,
+      routingPreset: snapshot.routingPreset,
+      routingProfiles: snapshot.routingProfiles,
+      catalog: snapshot.logicalCatalog,
+    }, 200, req, config);
+  }
+
+  if (url.pathname === LOCAL_ROUTING_RELOAD_PATH && req.method === "POST") {
+    if (ctx.principal !== "local-routing-reload-capability") {
+      return jsonResponse({ error: "routing reload capability required" }, 403, req, config);
+    }
+    const expectedHash = req.headers.get(LOCAL_ROUTING_RELOAD_CONFIG_HASH_HEADER) ?? "";
+    const outcome = withConfigMutationLockSync((): { ok: true; snapshot: RoutingRuntimeSnapshot } | { ok: false; reason: string } => {
+      const admitted = readConfigAdmissionSnapshot();
+      if (admitted.kind !== "read" || admitted.diagnostics.source !== "file" || admitted.diagnostics.error !== null) {
+        return { ok: false, reason: "routing config source unavailable" };
+      }
+      if (admitted.contentSha256 !== expectedHash) {
+        return { ok: false, reason: "config changed before routing reload" };
+      }
+      try {
+        const next = buildRoutingRuntimeSnapshotFromRaw(admitted.diagnostics.config, config);
+        applyPublishedRoutingProjection(config, next);
+        publishRoutingRuntimeSnapshotForConfig(config, next);
+        return { ok: true, snapshot: next };
+      } catch (error) {
+        return { ok: false, reason: jsonString(error, "routing reload failed") };
+      }
+    });
+    if (!outcome.ok) {
+      return jsonResponse({ error: outcome.reason }, 409, req, config);
+    }
+    const snapshot = outcome.snapshot;
+    return jsonResponse({
+      success: true,
+      routingFingerprint: snapshot.routingFingerprint,
+      routingPreset: snapshot.routingPreset,
+      routingProfiles: snapshot.routingProfiles,
+      catalog: snapshot.logicalCatalog,
+      configHash: expectedHash,
+    }, 200, req, config);
+  }
+
   if (url.pathname === "/api/routing-profiles" && req.method === "GET") {
     const profiles = listRoutingProfileIds(config).map(id => profileDto(config, id)).filter(
       (profile): profile is Record<string, unknown> => profile !== null,
@@ -289,6 +421,15 @@ export async function handleRoutingProfileRoutes(ctx: ManagementContext): Promis
       }, 400, req, config);
     }
 
+    if (isPresetManagedProfile(config, id)) {
+      return jsonResponse({
+        error: {
+          code: "preset_managed_profile",
+          message: `routing profile ${id} is managed by preset ${config.routingPreset}; use switch-codex instead of the profile API`,
+        },
+      }, 409, req, config);
+    }
+
     const previousProfile = mode === "update" ? getRoutingProfile(config, id) : undefined;
     let aliasMigration: { oldPublicModel: string; newPublicModel: string } | undefined;
     if (mode === "update" && previousProfile) {
@@ -317,27 +458,27 @@ export async function handleRoutingProfileRoutes(ctx: ManagementContext): Promis
         }, 400, req, config);
       }
     }
-    config.routingProfiles = nextProfiles;
-    if (config.routingPreset && ["lead", "bot", "worker", "expert"].includes(id)) {
-      const next = { ...config.routingProfiles };
-      delete next[id];
-      config.routingProfiles = next;
-    }
-    replaceRoutingRuntimeSnapshotForConfig(config);
-    // Creating the first profile on a process started profile-less must install the
-    // compatibility provider now; activation is synchronous and idempotent per configDir.
-    if (labActivationRequired(config, getConfigDir())) activateLab(config, getConfigDir());
     // An alias change on update renames the public model id; rewrite config
     // references (disabledModels, subagentModels, injectionModel,
     // shadowCallIntercept, claudeCode) so they follow the new alias.
     let shouldSyncClaudeAgentDefs = false;
-    if (previousProfile) {
-      const oldPublicModel = policyPublicModelId(id, previousProfile);
-      const newPublicModel = policyPublicModelId(id, getRoutingProfile(config, id)!);
-      shouldSyncClaudeAgentDefs = migrateProfileModelReferences(config, oldPublicModel, newPublicModel);
+    try {
+      persistRoutingConfigTransaction(config, deps, () => {
+        config.routingProfiles = nextProfiles;
+        if (previousProfile) {
+          const oldPublicModel = policyPublicModelId(id, previousProfile);
+          const newPublicModel = policyPublicModelId(id, getRoutingProfile(config, id)!);
+          shouldSyncClaudeAgentDefs = migrateProfileModelReferences(config, oldPublicModel, newPublicModel);
+        }
+      });
+    } catch (error) {
+      return jsonResponse({
+        error: { code: "routing_profile_persist_failed", message: jsonString(error, "routing profile update failed") },
+      }, 500, req, config);
     }
-    const save = deps.saveConfigPreservingClaudeCode ?? saveConfigPreservingClaudeCode;
-    save(config);
+    // Creating the first profile on a process started profile-less must install the
+    // compatibility provider now; activation is synchronous and idempotent per configDir.
+    if (labActivationRequired(config, getConfigDir())) activateLab(config, getConfigDir());
     reconcileLiveStateStores();
     const catalogRefresh = await convergeCodexCatalog();
     if (shouldSyncClaudeAgentDefs) await syncClaudeAgentDefsBestEffort();
@@ -359,14 +500,27 @@ export async function handleRoutingProfileRoutes(ctx: ManagementContext): Promis
     if (!Object.hasOwn(config.routingProfiles ?? {}, id)) {
       return jsonResponse({ error: "unknown routing profile" }, 404, req, config);
     }
+    if (isPresetManagedProfile(config, id)) {
+      return jsonResponse({
+        error: {
+          code: "preset_managed_profile",
+          message: `routing profile ${id} is managed by preset ${config.routingPreset}; use switch-codex instead of the profile API`,
+        },
+      }, 409, req, config);
+    }
 
     const nextProfiles = { ...(config.routingProfiles ?? {}) };
     delete nextProfiles[id];
-    if (Object.keys(nextProfiles).length > 0) config.routingProfiles = nextProfiles;
-    else deleteConfigTopLevelKey(config, "routingProfiles");
-    replaceRoutingRuntimeSnapshotForConfig(config);
-    const saveConfigPreservingClaudeCodeSafe = deps.saveConfigPreservingClaudeCode ?? saveConfigPreservingClaudeCode;
-    saveConfigPreservingClaudeCodeSafe(config);
+    try {
+      persistRoutingConfigTransaction(config, deps, () => {
+        if (Object.keys(nextProfiles).length > 0) config.routingProfiles = nextProfiles;
+        else deleteConfigTopLevelKey(config, "routingProfiles");
+      });
+    } catch (error) {
+      return jsonResponse({
+        error: { code: "routing_profile_persist_failed", message: jsonString(error, "routing profile delete failed") },
+      }, 500, req, config);
+    }
     reconcileLiveStateStores();
     const catalogRefresh = await convergeCodexCatalog();
     return jsonResponse({ success: true, id, catalogRefresh }, 200, req, config);

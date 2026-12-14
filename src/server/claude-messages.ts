@@ -48,6 +48,7 @@ import { stripOneMillionMarker } from "../claude/context-windows";
 import { captureAdmissionPolicy } from "./capture-admission-policy";
 import type { CapturedAdmissionPolicy } from "../types/admission-policy";
 import { captureClaudeInbound } from "../claude/inbound-debug";
+import { routingTurnContextForConfig } from "../routing/runtime-snapshot";
 import { declaredAnthropicServerTools, hostedAdvisorSelection, replayedAnthropicServerBlocks, systemCachePrefix, type HostedAdvisorSelection } from "../claude/inbound-content-options";
 import { linkAdvisorPlanConfig } from "./responses/advisor-plan-slot";
 import { claudeCodeForIngress } from "../claude/intercept/model-bindings";
@@ -1404,6 +1405,7 @@ async function handleClaudeMessagesWithBudget(
     advisorAdmissionPolicy,
     // The translated request never forwards the caller credential; resolve the principal first.
     ...bridgedConversationScope(req, config, logIds?.admission),
+    routingTurnContext: routingTurnContextForConfig(config),
     ...(logIds?.turnAdmissionLease ? { turnAdmissionLease: logIds.turnAdmissionLease } : {}),
     abortSignal: req.signal,
     promptCacheKeyIsSharedCohort: cacheKeySource === "system",

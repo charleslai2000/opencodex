@@ -27,6 +27,7 @@ import { costScore } from "./cost";
 import { evaluateCompatibilityForCandidate } from "./compatibility/policy";
 import { COMPATIBILITY_WEIGHT, type CandidateCompatibilityEvidence } from "./compatibility/types";
 import type { RouteCompatibilityEvidence } from "./trace";
+import { chooseReplicaByHrw } from "./replica-placement";
 
 /** Unknown health under "penalize": a low-but-not-zero deterministic floor. */
 export const HEALTH_UNKNOWN_PENALTY_SCORE = 0.3;
@@ -48,16 +49,21 @@ export interface PolicyRequestEvidence {
   encryptedCodexTask?: boolean;
 }
 
+export interface PolicyAffinityPreference {
+  provider: string;
+  model: string;
+}
+
 export interface PolicyCandidateEvidence {
   provider: string;
   model: string;
   accountRef?: string;
   /** Codex pool account id (provider "openai"); used to derive account-scoped quota evidence. */
   codexAccountId?: string;
-  /** Ordered route candidate's physical effort; evaluated against capability evidence. */
-  effectiveReasoningEffort?: string;
   /** A failed effective-transport resolution excludes the candidate under every unknown policy. */
   routeResolutionFailed?: boolean;
+  /** Ordered-route candidate-local effort; absent means the request logical effort. */
+  effectiveReasoningEffort?: string;
   capability?: RouteCapabilityEvidence;
   health?: RouteHealthEvidence;
   quota?: RouteQuotaEvidence;
@@ -265,19 +271,28 @@ export function evaluatePolicyProfile(
   requestEvidence: PolicyRequestEvidence,
   candidateEvidence: PolicyCandidateEvidence[],
   now = Date.now(),
-  bound?: { provider: string; model: string },
+  affinityPreference?: PolicyAffinityPreference,
+  affinitySelectionReason?: "affinity-hit" | "affinity-invalidated",
+  placementKey?: string,
 ): PolicyEvaluationResult {
   const profile = getRoutingProfile(config, profileId);
   if (!profile) throw new Error(`Unknown routing profile: ${profileId}`);
 
   const candidates: PolicyEvaluationCandidate[] = [];
   let selectedIndex: number | null = null;
+  let normalSelectedIndex: number | null = null;
   let bestScore = Number.NEGATIVE_INFINITY;
+  let affinityHit = false;
 
   profile.candidates.forEach((declared, index) => {
-    const evidence = candidateEvidence.find(
-      candidate => candidate.provider === declared.provider && candidate.model === declared.model,
-    ) ?? { provider: declared.provider, model: declared.model };
+    const indexed = candidateEvidence[index];
+    const evidence = indexed
+      && indexed.provider === declared.provider
+      && indexed.model === declared.model
+      ? indexed
+      : candidateEvidence.find(
+          candidate => candidate.provider === declared.provider && candidate.model === declared.model,
+        ) ?? { provider: declared.provider, model: declared.model };
     const effectiveRequestEvidence = evidence.effectiveReasoningEffort === undefined
       ? requestEvidence
       : { ...requestEvidence, reasoningEffort: evidence.effectiveReasoningEffort };
@@ -285,6 +300,14 @@ export function evaluatePolicyProfile(
       ...requirementFor(profile.require, evidence.capability, evidence.quota),
       ...requestRequirementFor(effectiveRequestEvidence, evidence.capability),
     ];
+    if (declared.efforts !== undefined && effectiveRequestEvidence.reasoningEffort !== undefined) {
+      requirements.push({
+        id: "candidate-effort",
+        expected: effectiveRequestEvidence.reasoningEffort,
+        actual: declared.efforts.join(","),
+        outcome: declared.efforts.includes(effectiveRequestEvidence.reasoningEffort) ? "satisfied" : "unsatisfied",
+      });
+    }
     const exclusions: RouteExclusionReason[] = [];
     const routeUnavailable = evidence.routeResolutionFailed === true;
     if (routeUnavailable) exclusions.push({ code: "route-unavailable" });
@@ -404,7 +427,6 @@ export function evaluatePolicyProfile(
       costValue = COST_UNKNOWN_PENALTY_SCORE;
     }
 
-    if (bound && declared.provider === bound.provider && declared.model === bound.model) eligible = !routeUnavailable && !unsatisfied && !excludedByUnknown && !overCostLimit && !unknownCostBlocked;
     const priorityScore = configuredPriorityScore(index, profile.candidates.length);
     const healthWeight = profile.optimize.health;
     const quotaWeight = profile.optimize.quota;
@@ -462,11 +484,43 @@ export function evaluatePolicyProfile(
     };
     candidates.push(evaluated);
 
-    if (evaluated.eligible && (bound && declared.provider === bound.provider && declared.model === bound.model || (!bound && score.total > bestScore))) {
+    if (evaluated.eligible && score.total > bestScore) {
       bestScore = score.total;
       selectedIndex = index;
     }
   });
+
+  normalSelectedIndex = selectedIndex;
+  if (affinityPreference) {
+    const stickyIndex = candidates.findIndex(candidate =>
+      candidate.eligible
+      && candidate.provider === affinityPreference.provider
+      && candidate.model === affinityPreference.model,
+    );
+    if (stickyIndex >= 0) {
+      selectedIndex = stickyIndex;
+      affinityHit = true;
+    }
+  }
+
+  let replicaHrwSelected = false;
+  if (!affinityHit && (!affinityPreference || affinitySelectionReason === "affinity-invalidated") && placementKey) {
+    const winner = normalSelectedIndex === null ? undefined : profile.candidates[normalSelectedIndex];
+    if (winner?.replicaGroup) {
+      const siblings = profile.candidates
+        .map((declared, index) => ({ declared, index, evaluated: candidates[index]! }))
+        .filter(({ declared, evaluated }) => declared.replicaGroup === winner.replicaGroup && evaluated.eligible);
+      const placement = chooseReplicaByHrw(
+        placementKey,
+        siblings.map(({ evaluated }) => ({ provider: evaluated.provider, model: evaluated.model })),
+      );
+      const placed = siblings.find(({ evaluated }) => evaluated.provider === placement?.provider && evaluated.model === placement?.model);
+      if (placed) {
+        selectedIndex = placed.index;
+        replicaHrwSelected = true;
+      }
+    }
+  }
 
   const trace = buildRouteDecisionTrace({
     requestedModel: policyModelId(profileId),
@@ -492,7 +546,8 @@ export function evaluatePolicyProfile(
         candidateIndex: selectedIndex,
         provider: candidates[selectedIndex]!.provider,
         model: candidates[selectedIndex]!.model,
-        reason: "policy-selected",
+        reason: affinityHit ? "affinity-hit" : affinitySelectionReason === "affinity-invalidated" ? "affinity-invalidated" : replicaHrwSelected ? "replica-hrw" : "policy-selected",
+        ...(replicaHrwSelected ? { tieBreak: "replica-hrw" } : {}),
       },
   });
 
