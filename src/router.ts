@@ -91,7 +91,20 @@ function routeOrderedProfile(config: OcxConfig, profile: NormalizedRoutingProfil
       compatibility: undefined,
     } } };
     const stepProfile = getRoutingProfile(stepConfig, policyId)!;
-    const evidenceRows = assemblePolicyCandidateEvidence(config, stepProfile, now, { routedProviderConfig }).map((item, index) => ({
+    // Admission is about the exact candidate-local upstream effort, not the client's logical rung.
+    const candidateConfig = { ...config, providers: { ...config.providers } };
+    for (const candidate of step.candidates) {
+      const provider = candidateConfig.providers[candidate.provider];
+      if (!provider) continue;
+      candidateConfig.providers[candidate.provider] = {
+        ...provider,
+        modelReasoningEfforts: {
+          ...(provider.modelReasoningEfforts ?? {}),
+          [candidate.model]: [...new Set([...(provider.modelReasoningEfforts?.[candidate.model] ?? []), candidate.upstreamEffort ?? logicalEffort])],
+        },
+      };
+    }
+    const evidenceRows = assemblePolicyCandidateEvidence(candidateConfig, stepProfile, now, { routedProviderConfig }).map((item, index) => ({
       ...item, effectiveReasoningEffort: step.candidates[index]?.upstreamEffort ?? logicalEffort,
     }));
     const evaluation = evaluatePolicyProfile(stepConfig, policyId, evidence, evidenceRows, now);
