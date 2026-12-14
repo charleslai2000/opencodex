@@ -54,6 +54,8 @@ export interface PolicyCandidateEvidence {
   accountRef?: string;
   /** Codex pool account id (provider "openai"); used to derive account-scoped quota evidence. */
   codexAccountId?: string;
+  /** Ordered route candidate's physical effort; evaluated against capability evidence. */
+  effectiveReasoningEffort?: string;
   /** A failed effective-transport resolution excludes the candidate under every unknown policy. */
   routeResolutionFailed?: boolean;
   capability?: RouteCapabilityEvidence;
@@ -263,6 +265,7 @@ export function evaluatePolicyProfile(
   requestEvidence: PolicyRequestEvidence,
   candidateEvidence: PolicyCandidateEvidence[],
   now = Date.now(),
+  bound?: { provider: string; model: string },
 ): PolicyEvaluationResult {
   const profile = getRoutingProfile(config, profileId);
   if (!profile) throw new Error(`Unknown routing profile: ${profileId}`);
@@ -275,9 +278,12 @@ export function evaluatePolicyProfile(
     const evidence = candidateEvidence.find(
       candidate => candidate.provider === declared.provider && candidate.model === declared.model,
     ) ?? { provider: declared.provider, model: declared.model };
+    const effectiveRequestEvidence = evidence.effectiveReasoningEffort === undefined
+      ? requestEvidence
+      : { ...requestEvidence, reasoningEffort: evidence.effectiveReasoningEffort };
     const requirements = [
       ...requirementFor(profile.require, evidence.capability, evidence.quota),
-      ...requestRequirementFor(requestEvidence, evidence.capability),
+      ...requestRequirementFor(effectiveRequestEvidence, evidence.capability),
     ];
     const exclusions: RouteExclusionReason[] = [];
     const routeUnavailable = evidence.routeResolutionFailed === true;
@@ -398,6 +404,7 @@ export function evaluatePolicyProfile(
       costValue = COST_UNKNOWN_PENALTY_SCORE;
     }
 
+    if (bound && declared.provider === bound.provider && declared.model === bound.model) eligible = !routeUnavailable && !unsatisfied && !excludedByUnknown && !overCostLimit && !unknownCostBlocked;
     const priorityScore = configuredPriorityScore(index, profile.candidates.length);
     const healthWeight = profile.optimize.health;
     const quotaWeight = profile.optimize.quota;
@@ -455,7 +462,7 @@ export function evaluatePolicyProfile(
     };
     candidates.push(evaluated);
 
-    if (evaluated.eligible && score.total > bestScore) {
+    if (evaluated.eligible && (bound && declared.provider === bound.provider && declared.model === bound.model || (!bound && score.total > bestScore))) {
       bestScore = score.total;
       selectedIndex = index;
     }

@@ -47,10 +47,14 @@ import {
   buildRouteDecisionTrace,
   type RouteDecisionKind,
   type RouteDecisionTraceV1,
+  type RouteCandidateTrace,
   type TraceCandidateInput,
 } from "./routing/trace";
-import { getRoutingProfile, resolvePolicyProfileId, POLICY_NAMESPACE } from "./routing/profile";
+import { getRoutingProfile, resolvePolicyProfileId, policyModelId, POLICY_NAMESPACE, type NormalizedRoutingProfile } from "./routing/profile";
 import { evaluatePolicyProfile, type PolicyRequestEvidence } from "./routing/evaluator";
+import { orderedPlacementKey, selectOrderedRouteCandidate, type OrderedRoutePlan } from "./routing/ordered-route";
+import { rankCandidatesByHrw } from "./routing/replica-placement";
+import { forgetOrderedAffinity, forgetPolicyAffinity, lookupOrderedAffinity, lookupPolicyAffinity, orderedAffinityKey, policyAffinityKey, rememberPolicyAffinity } from "./routing/session-affinity";
 import { assemblePolicyCandidateEvidence } from "./routing/compatibility/assemble";
 import { resolveModelPolicy, type ResolvedModelPolicy } from "./providers/resolved-model-policy";
 import { registerConcreteRouteResolver } from "./codex/catalog/concrete-route";
@@ -61,6 +65,58 @@ export class AnthropicSecondaryInstanceUnavailableError extends Error {
     super("Anthropic Pool 2 requires an enabled configured provider with valid OAuth ownership");
     this.name = "AnthropicSecondaryInstanceUnavailableError";
   }
+}
+
+function routeOrderedProfile(config: OcxConfig, profile: NormalizedRoutingProfile, policyId: string, evidence: PolicyRequestEvidence, affinityContext?: PolicyAffinityContext): RouteResult {
+  if (profile.compatibility) throw new Error("ordered profiles cannot use Compatibility Lab compatibility evaluation yet");
+  const logicalEffort = evidence.reasoningEffort;
+  const steps = logicalEffort ? profile.routes?.[logicalEffort] : undefined;
+  if (!logicalEffort || !steps?.length) throw new NoEligiblePolicyCandidateError(policyId);
+  const plan: OrderedRoutePlan = { logicalEffort, steps: steps.map((step, stepIndex) => ({
+    candidates: step.candidates.map((candidate, candidateIndex) => ({ ...candidate, upstreamEffort: candidate.upstreamEffort ?? logicalEffort, stepIndex, candidateIndex })),
+  })) };
+  const placementKey = affinityContext?.placementPrincipal && affinityContext.sessionLane
+    ? orderedPlacementKey(affinityContext.placementPrincipal, policyId, logicalEffort, affinityContext.sessionLane) : undefined;
+  const affinityKey = orderedAffinityKey(affinityContext?.principal, policyId, logicalEffort, affinityContext?.sessionLane);
+  const bound = affinityKey ? lookupOrderedAffinity(affinityKey) : undefined;
+  const now = Date.now();
+  const ranked: Array<Array<{ eligible: boolean; score?: { total: number } }>> = [];
+  const traces: RouteCandidateTrace[] = [];
+  for (const [stepIndex, step] of plan.steps.entries()) {
+    const stepConfig: OcxConfig = { ...config, routingProfiles: { ...config.routingProfiles, [policyId]: {
+      candidates: step.candidates.map(({ provider, model }) => ({ provider, model })),
+      require: config.routingProfiles?.[policyId]?.require, optimize: config.routingProfiles?.[policyId]?.optimize,
+      limits: config.routingProfiles?.[policyId]?.limits, unknownEvidence: config.routingProfiles?.[policyId]?.unknownEvidence,
+      compatibility: undefined,
+    } } };
+    const stepProfile = getRoutingProfile(stepConfig, policyId)!;
+    const evidenceRows = assemblePolicyCandidateEvidence(config, stepProfile, now, { routedProviderConfig }).map((item, index) => ({
+      ...item, effectiveReasoningEffort: step.candidates[index]?.upstreamEffort ?? logicalEffort,
+    }));
+    const evaluation = evaluatePolicyProfile(stepConfig, policyId, evidence, evidenceRows, now);
+    ranked.push(evaluation.candidates.map(row => ({ eligible: row.eligible, score: row.score })));
+    evaluation.candidates.forEach((row, candidateIndex) => {
+      const candidate = step.candidates[candidateIndex]!;
+      traces.push({ ...row, stepIndex, candidateIndex, upstreamEffort: candidate.upstreamEffort });
+    });
+  }
+  const boundCandidate = bound && plan.steps[bound.stepIndex]?.candidates[bound.candidateIndex];
+  const boundRow = boundCandidate && ranked[bound.stepIndex]?.[bound.candidateIndex];
+  const affinitySelected = boundCandidate && boundRow?.eligible && boundCandidate.provider === bound.provider
+    && boundCandidate.model === bound.model && boundCandidate.upstreamEffort === bound.upstreamEffort ? boundCandidate : undefined;
+  const selected = affinitySelected ? { candidate: affinitySelected, stepIndex: affinitySelected.stepIndex }
+    : selectOrderedRouteCandidate(plan, candidate => ranked[candidate.stepIndex]?.[candidate.candidateIndex]?.eligible === true,
+      new Set(), rows => (placementKey ? rankCandidatesByHrw(placementKey, rows) : rows)[0]);
+  if (!selected) throw new NoEligiblePolicyCandidateError(policyId);
+  if (bound && !affinitySelected && affinityKey) forgetOrderedAffinity(affinityKey);
+  const selectedIndex = traces.findIndex(row => row.stepIndex === selected.candidate.stepIndex && row.candidateIndex === selected.candidate.candidateIndex);
+  const trace = buildRouteDecisionTrace({ requestedModel: policyModelId(policyId), routeKind: "policy",
+    profile: { id: profile.id, revision: profile.revision }, requirements: [], candidates: traces,
+    selected: { provider: selected.candidate.provider, model: selected.candidate.model, candidateIndex: selectedIndex,
+      reason: affinitySelected ? "affinity-hit" : bound ? "affinity-invalidated" : placementKey ? "ordered-hrw" : "ordered-step" } });
+  const routed = routeModelInternal(config, `${selected.candidate.provider}/${selected.candidate.model}`, true);
+  return { ...routed, routeKind: "policy", orderedRoute: true, orderedUpstreamEffort: selected.candidate.upstreamEffort,
+    routeReason: trace.selected.reason, routeDecision: trace };
 }
 
 export class UnknownRoutingPolicyError extends Error {
@@ -89,6 +145,8 @@ export interface RouteResult {
   staticPolicy: ResolvedModelPolicy;
   /** Which deterministic routing path produced this route (RI-01). */
   routeKind: RouteDecisionKind;
+  orderedRoute?: true;
+  orderedUpstreamEffort?: string;
   /** Stable wire reason code for the selected route (RI-01). */
   routeReason: string;
   codexAccountMode?: CodexAccountMode;
@@ -459,6 +517,7 @@ function routeModelInternal(
   allowCompactionNativeFallback = false,
   preview = false,
   redirectState: BlockedModelRedirectState = { visited: new Set<string>(), edges: 0, requestedModel: modelId },
+  affinityContext?: PolicyAffinityContext,
 ): RouteResult {
   const slash = modelId.indexOf("/");
   // Policy namespace is system-reserved: an explicit `policy/<id>` or a
@@ -473,13 +532,16 @@ function routeModelInternal(
     throw new UnknownRoutingPolicyError(policyId ?? modelId.slice(POLICY_NAMESPACE.length + 1));
   }
   if (profile && policyId) {
+    if (profile.routes) return routeOrderedProfile(config, profile, policyId, policyEvidence ?? {}, affinityContext);
     // One clock read per decision keeps candidate evidence, exclusions, and
     // scores mutually consistent and reproducible.
     const now = Date.now();
     const candidateEvidence = assemblePolicyCandidateEvidence(config, profile, now, {
       routedProviderConfig,
     });
-    const evaluation = evaluatePolicyProfile(config, policyId, policyEvidence ?? {}, candidateEvidence, now);
+    const affinityKey = policyAffinityKey(affinityContext?.principal, policyId, affinityContext?.sessionLane);
+    const bound = affinityKey ? lookupPolicyAffinity(affinityKey, now) : undefined;
+    const evaluation = evaluatePolicyProfile(config, policyId, policyEvidence ?? {}, candidateEvidence, now, bound);
     if (evaluation.selectedIndex === null) {
       throw new NoEligiblePolicyCandidateError(policyId, evaluation.trace);
     }
@@ -755,18 +817,21 @@ function routeWithDecisionTrace(config: OcxConfig, modelId: string, route: Route
   return route;
 }
 
+export interface PolicyAffinityContext { principal?: string; placementPrincipal?: string; sessionLane?: string; }
+
 export function routeModel(
   config: OcxConfig,
   modelId: string,
   policyEvidence?: PolicyRequestEvidence,
+  affinityContext?: PolicyAffinityContext,
 ): RouteResult {
-  const route = routeModelInternal(config, modelId, false, policyEvidence);
+  const route = routeModelInternal(config, modelId, false, policyEvidence, false, false, undefined, affinityContext);
   return routeWithDecisionTrace(config, modelId, route);
 }
 
 /** Resolve a route for capability inspection without creating combo selection state. */
-export function previewRouteModel(config: OcxConfig, modelId: string): RouteResult {
-  return routeWithDecisionTrace(config, modelId, routeModelInternal(config, modelId, false, undefined, false, true));
+export function previewRouteModel(config: OcxConfig, modelId: string, policyEvidence?: PolicyRequestEvidence): RouteResult {
+  return routeWithDecisionTrace(config, modelId, routeModelInternal(config, modelId, false, policyEvidence, false, true));
 }
 
 /**

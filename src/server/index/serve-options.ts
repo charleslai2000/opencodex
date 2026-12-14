@@ -1249,7 +1249,14 @@ export function createServeOptions(ctx: ServeOptionsContext) {
             effortRowKnownIds,
           ));
         });
+        const { logicalModelCatalogRows } = await import("../../routing/presets");
+        const logicalRows = logicalModelCatalogRows(config);
         const data = [
+          ...logicalRows.filter(row => {
+            const routes = config.routingProfiles?.[row.id]?.routes;
+            const targets = Object.values(routes ?? {}).flatMap(steps => steps.flatMap(step => step.candidates));
+            return targets.length > 0 && targets.every(target => listAllows(target.provider, target.model));
+          }),
           ...visibleNatives
             .filter(id => listAllows(OPENAI_CODEX_PROVIDER_ID, id))
             .flatMap(id => expandedNativeModelRow(id)),

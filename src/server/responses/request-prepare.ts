@@ -56,6 +56,8 @@ import {
   promotePromptCacheKeySession, reasoningReplayConversationIdFromResponsesRequest,
 } from "../request-log-conversation";
 import { contextPrincipalIdOf, resolveContextPrincipal } from "../auth-cors";
+import { getOrAllocateRequestSessionLane } from "../request-log-conversation";
+import { orderedAffinityKey, orderedPlacementKey, policyAffinityKey, rememberOrderedAffinity, rememberPolicyAffinity } from "../../routing/session-affinity";
 import { responseTurnMembership } from "./turn-membership";
 import { resolveSkillsSnapshotScopeKey, snapshotSkillsCatalogInBody } from "./skills-snapshot";
 import {
@@ -785,8 +787,49 @@ export async function prepareResponsesRequest(
     toolLoopPinnedRoutes.add(pinnedRoute);
     return pinnedRoute;
   };
-  const routeSelector = (selector: string): RouteResult =>
-    pinnedComboContinuation(selector) ?? routeModel(config, selector, routeEvidence(options, parsed));
+  const routeSelector = (selector: string): RouteResult => {
+    const principal = contextPrincipalIdOf(options.admission);
+    const placementPrincipal = principal;
+    const lane = getOrAllocateRequestSessionLane(req);
+    const evidence = routeEvidence(options, parsed);
+    const routed = pinnedComboContinuation(selector) ?? routeModel(config, selector, evidence, { principal, placementPrincipal, sessionLane: lane });
+    if (routed.routeKind === "policy" && !routed.orderedRoute && routed.routeDecision?.profile) {
+      const key = policyAffinityKey(principal, routed.routeDecision.profile.id, lane);
+      if (key) {
+        logCtx.policyAffinityKey = key; logCtx.policyAffinityTarget = { provider: routed.providerName, model: routed.modelId };
+        const previous = options.onResponseComplete;
+        options.onResponseComplete = model => {
+          if (logCtx.policyAffinityKey && logCtx.policyAffinityTarget) {
+            const served = routeModel(config, model, evidence, { principal, placementPrincipal, sessionLane: lane });
+            if (served.providerName === logCtx.policyAffinityTarget.provider && served.modelId === logCtx.policyAffinityTarget.model) rememberPolicyAffinity(logCtx.policyAffinityKey, logCtx.policyAffinityTarget);
+          }
+          previous?.(model);
+        };
+      }
+    }
+    if (routed.orderedRoute) {
+      logCtx.routeDecision = routed.routeDecision;
+      logCtx.orderedPlacementKey = placementPrincipal && routed.routeDecision?.profile && evidence.reasoningEffort
+        ? orderedPlacementKey(placementPrincipal, routed.routeDecision.profile.id, evidence.reasoningEffort, lane) : undefined;
+      logCtx.orderedAffinityKey = routed.routeDecision?.profile && evidence.reasoningEffort
+        ? orderedAffinityKey(principal, routed.routeDecision.profile.id, evidence.reasoningEffort, lane) : undefined;
+      const selected = routed.routeDecision?.candidates[routed.routeDecision.selected.candidateIndex];
+      if (selected?.stepIndex !== undefined && selected.candidateIndex !== undefined && selected.upstreamEffort) {
+        logCtx.orderedAffinityTarget = { stepIndex: selected.stepIndex, candidateIndex: selected.candidateIndex, provider: selected.provider, model: selected.model, upstreamEffort: selected.upstreamEffort };
+        const previous = options.onResponseComplete;
+        options.onResponseComplete = model => {
+          if (logCtx.orderedAffinityKey && logCtx.orderedAffinityTarget) {
+            const served = routeModel(config, model, evidence, { principal, placementPrincipal, sessionLane: lane });
+            if (served.providerName === logCtx.orderedAffinityTarget.provider && served.modelId === logCtx.orderedAffinityTarget.model) {
+              rememberOrderedAffinity(logCtx.orderedAffinityKey, logCtx.orderedAffinityTarget);
+            }
+          }
+          previous?.(model);
+        };
+      }
+    }
+    return routed;
+  };
   // The subagent fallback chain checks availability through the same ordered selection, so a tool continuation
   // answered by one of its quota-only Combos keeps that Combo before the chain is walked. Its result is marked
   // pinned, so the reroute goes through the pin even when the Combo's selector matches the requested bare model.
@@ -994,6 +1037,14 @@ export async function prepareResponsesRequest(
       hop.commit();
     }
     leaveDirectLaneIfRerouted(options, route, parsed, logCtx);
+    if (route.orderedUpstreamEffort) {
+      parsed.options.reasoning = route.orderedUpstreamEffort;
+      if (parsed._rawBody && typeof parsed._rawBody === "object") {
+        const raw = parsed._rawBody as { reasoning?: Record<string, unknown> };
+        if (raw.reasoning && typeof raw.reasoning === "object") raw.reasoning.effort = route.orderedUpstreamEffort;
+      }
+    }
+    logCtx.routeDecision = route.routeDecision;
     // Name the phase in the persisted route decision, so the request log says why this turn went to
     // the memory destination instead of leaving it looking like a plain user selection. Set here, on
     // the resolved route, so a combo child's own route carries it too.

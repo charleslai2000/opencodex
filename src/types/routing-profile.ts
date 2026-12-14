@@ -7,6 +7,17 @@ export interface OcxRoutingProfileCandidate {
   model: string;
 }
 
+/** Candidate-local effort sent through the normal provider wire-effort mapper. */
+export interface OcxRoutingRouteCandidate {
+  provider: string;
+  model: string;
+  upstreamEffort?: string;
+}
+
+export interface OcxRoutingRouteStep {
+  candidates: OcxRoutingRouteCandidate[];
+}
+
 export interface OcxRoutingProfileRequirements {
   /** Minimum model context window in tokens. */
   minContextWindow?: number;
@@ -71,11 +82,16 @@ export interface OcxRoutingProfileCompatibility {
 }
 
 export interface OcxRoutingProfileConfig {
+  /** Explicit, strictly ordered route steps keyed by logical reasoning effort. */
+  /** Client-visible catalog limits; these do not relax physical-route admission. */
+  advertisedContextWindow?: number;
+  advertisedMaxOutputTokens?: number;
+  routes?: Record<string, OcxRoutingRouteStep[]>;
   /**
    * Explicit candidate allowlist (`provider/model` refs). No implicit
-   * expansion in v1.
+   * expansion in v1. Mutually exclusive with `routes`.
    */
-  candidates: OcxRoutingProfileCandidate[];
+  candidates?: OcxRoutingProfileCandidate[];
   /** Optional public model name replacing the default `policy/<id>` slug. */
   alias?: string;
   /** Hard requirements evaluated before scoring. */

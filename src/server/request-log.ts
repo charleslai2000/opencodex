@@ -145,6 +145,12 @@ export interface RequestLogContext extends DaybreakProgramFields, UpstreamErrorD
   logicalRequestId?: string;
   /** Process-local privacy-bounded cache diagnostic; never persisted with request logs. */
   cacheDiagnosticDraft?: CacheDiagnosticDraft;
+  /** Internal, request-lifetime routing affinity only; excluded from all serialized entries. */
+  policyAffinityKey?: string;
+  policyAffinityTarget?: { provider: string; model: string };
+  orderedPlacementKey?: string;
+  orderedAffinityKey?: string;
+  orderedAffinityTarget?: { stepIndex: number; candidateIndex: number; provider: string; model: string; upstreamEffort: string };
   /**
    * Internal live reference to this request's execution budget; omitted from RequestLogEntry and
    * JSONL. Read at final-log time so the row reports the budget's FINAL state rather than a
@@ -373,6 +379,10 @@ export interface RequestLogEntry extends DaybreakProgramFields, UpstreamErrorDia
   accountLogLabel?: string;
   /** Anthropic pool account of `provider` (#8383): its p-label, beside the unchanged `accountLogLabel`. */
   accountTag?: `p${string}`;
+  /** Request-local placement metadata, never persisted in usage.jsonl. */
+  orderedPlacementKey?: string;
+  orderedAffinityKey?: string;
+  orderedAffinityTarget?: { stepIndex: number; candidateIndex: number; provider: string; model: string; upstreamEffort: string };
   /** Best-effort chat/session correlation for Logs grouping (#330). */
   conversationId?: string;
   requestedModel?: string;

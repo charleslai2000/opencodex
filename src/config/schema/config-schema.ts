@@ -1030,6 +1030,10 @@ export const configSchema = z.object({
       : issue.path;
     ctx.addIssue({ code: "custom", path, message: issue.message });
   }
+  const routingPreset = (config as { routingPreset?: unknown }).routingPreset;
+  if (routingPreset !== undefined && routingPreset !== "openai" && routingPreset !== "openai-api" && routingPreset !== "deepseek") {
+    ctx.addIssue({ code: "custom", path: ["routingPreset"], message: "routingPreset must be openai, openai-api, or deepseek" });
+  }
   const routingProfiles = (config as { routingProfiles?: unknown }).routingProfiles;
   if (routingProfiles !== undefined) {
     if (!routingProfiles || typeof routingProfiles !== "object" || Array.isArray(routingProfiles)) {

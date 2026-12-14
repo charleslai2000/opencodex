@@ -1,0 +1,54 @@
+import { describe, expect, test } from "bun:test";
+import { routeModel } from "../../src/router";
+import { routingProfileIssues, getRoutingProfile } from "../../src/routing/profile";
+import { evaluatePolicyProfile } from "../../src/routing/evaluator";
+import { selectOrderedRouteCandidate, type OrderedRoutePlan } from "../../src/routing/ordered-route";
+import { compileRoutingPreset } from "../../src/routing/presets";
+import type { OcxConfig } from "../../src/types";
+
+function config(routes: OcxConfig["routingProfiles"] extends Record<string, infer P> | undefined ? P : never, overrides: Partial<OcxConfig> = {}): OcxConfig {
+  return { port: 10100, defaultProvider: "a", providers: {
+    a: { adapter: "openai-chat", baseUrl: "https://a.example/v1", apiKey: "a", models: ["m1"] },
+    b: { adapter: "openai-chat", baseUrl: "https://b.example/v1", apiKey: "b", models: ["m2"] },
+  }, routingProfiles: { worker: { alias: "worker", ...routes } as never }, ...overrides };
+}
+
+describe("ordered policy routes", () => {
+  test("chooses only the first eligible step and ranks inside that step", () => {
+    const plan: OrderedRoutePlan = { logicalEffort: "medium", steps: [
+      { candidates: [{ provider: "a", model: "m1", stepIndex: 0, candidateIndex: 0 }, { provider: "b", model: "m2", stepIndex: 0, candidateIndex: 1 }] },
+      { candidates: [{ provider: "b", model: "m2", stepIndex: 1, candidateIndex: 0 }] },
+    ] };
+    expect(selectOrderedRouteCandidate(plan, () => true, new Set(), rows => rows[1])).toMatchObject({ stepIndex: 0, candidate: { provider: "b" } });
+    expect(selectOrderedRouteCandidate(plan, candidate => candidate.stepIndex === 1, new Set(), rows => rows[0])).toMatchObject({ stepIndex: 1 });
+  });
+
+  test("validates routes exclusively and normalizes candidate-local effort", () => {
+    const cfg = config({ routes: { medium: [{ candidates: [{ provider: "a", model: "m1", upstreamEffort: "high" }] }] } } as never);
+    const profile = getRoutingProfile(cfg, "worker")!;
+    expect(profile.routes?.medium?.[0]?.candidates[0]).toMatchObject({ stepIndex: 0, candidateIndex: 0, upstreamEffort: "high" });
+    expect(routingProfileIssues("worker", { candidates: [{ provider: "a", model: "m1" }], routes: { medium: [{ candidates: [{ provider: "a", model: "m1" }] }] }, alias: "worker" }, cfg)).toContainEqual(expect.objectContaining({ message: "exactly one of candidates or routes must be configured" }));
+  });
+
+  test("effort mapping is part of admission evidence, not just dispatch", () => {
+    const cfg = config({ routes: { medium: [{ candidates: [{ provider: "a", model: "m1", upstreamEffort: "high" }] }] } } as never);
+    const profile = getRoutingProfile(cfg, "worker")!;
+    const evaluatorConfig = { ...cfg, routingProfiles: { worker: { alias: "worker", candidates: [{ provider: "a", model: "m1" }] } } };
+    const result = evaluatePolicyProfile(evaluatorConfig, "worker", { reasoningEffort: "medium" }, [{ provider: "a", model: "m1", effectiveReasoningEffort: "high", capability: { reasoningEfforts: ["medium"] } }]);
+    expect(result.candidates[0]?.requirements).toContainEqual(expect.objectContaining({ id: "request-reasoning-effort", outcome: "unsatisfied", expected: "high" }));
+    expect(result.candidates[0]?.eligible).toBe(false);
+    expect(profile.routes?.medium?.[0]?.candidates[0]?.upstreamEffort).toBe("high");
+  });
+
+  test("routing presets target current physical model ids and preserve logical effort ladders", () => {
+    const profiles = compileRoutingPreset("openai");
+    expect(profiles.lead?.routes?.high?.[0]?.candidates[0]).toMatchObject({ provider: "openai", model: "gpt-6-luna", upstreamEffort: "high" });
+    expect(profiles.bot?.routes?.medium).toHaveLength(2);
+    expect(compileRoutingPreset("openai-api").lead?.routes?.low?.[0]?.candidates[0]?.provider).toBe("openai-apikey");
+  });
+
+  test("a profile without requested logical effort refuses instead of silently defaulting", () => {
+    const cfg = config({ routes: { low: [{ candidates: [{ provider: "a", model: "m1" }] }] } } as never);
+    expect(() => routeModel(cfg, "worker", { reasoningEffort: "medium" })).toThrow();
+  });
+});

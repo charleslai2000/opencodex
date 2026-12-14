@@ -18,7 +18,7 @@ export type { OcxComboSpeedTier } from "./combo-speed-tier";
 export type { OcxWebSearchSidecarConfig } from "./web-search-sidecar";
 export type { OcxClaudeClassifierEffort, OcxClaudeRemoteHostConfig } from "./claude-code-options";
 export type {
-  OcxRoutingUnknownEvidenceMode, OcxRoutingProfileCandidate, OcxRoutingProfileRequirements, OcxRoutingProfileOptimize,
+  OcxRoutingUnknownEvidenceMode, OcxRoutingProfileCandidate, OcxRoutingRouteCandidate, OcxRoutingRouteStep, OcxRoutingProfileRequirements, OcxRoutingProfileOptimize,
   OcxRoutingUnknownCostCapMode, OcxRoutingProfileLimits, OcxRoutingProfileUnknownEvidence,
   OcxRoutingProfileCompatibilitySuite, OcxRoutingProfileCompatibility, OcxRoutingProfileConfig,
 } from "./routing-profile";
@@ -1519,6 +1519,8 @@ export interface OcxConfig extends OcxLinkHomeConfig, CodexAccountLoginConfig {
    * scoring. Existing model ids are never routed through profiles implicitly.
    */
   routingProfiles?: Record<string, OcxRoutingProfileConfig>;
+  /** Active operator-selected route preset; absent preserves ordinary policy behavior. */
+  routingPreset?: "openai" | "openai-api" | "deepseek";
   /** Background proactive token refresh ("Token Guardian"). Off by default; see OcxTokenGuardianConfig. */
   tokenGuardian?: OcxTokenGuardianConfig;
   /** Additional exact origins allowed for CORS (e.g. HTTPS or chrome-extension://<id>). Loopback origins are always allowed. */

@@ -59,6 +59,7 @@ import { estimateTokens } from "../lib/token-estimate";
 import { AnthropicSecondaryInstanceUnavailableError, captureRouteStaticPolicy, NoEligiblePolicyCandidateError, UnknownRoutingPolicyError, routeModel } from "../router";
 import { MODEL_DENIED, modelDeniedResponse, ModelDeniedError, projectModelDeniedLog } from "../lib/denied-models";
 import { evidenceFromBody } from "../routing/request-evidence";
+import { orderedAffinityKey, orderedPlacementKey, rememberOrderedAffinity } from "../routing/session-affinity";
 import { resolveWireProtocolOverride } from "./adapter-resolve";
 import { resolveOpenCodeGoTransport } from "../providers/opencode-go-transport";
 import {
@@ -95,6 +96,7 @@ import {
   assertRouteAllowedByScope,
   resolveAdmissionModelScope,
 } from "./admission-model-scope";
+import { contextPrincipalIdOf } from "./auth-cors";
 import type { DataPlaneAdmission } from "./auth-cors";
 import { bridgedConversationScope } from "./responses/shadow-follow-conversation";
 import { tryClaimNativeMainProfileForTurn } from "../codex/native-main-admission";
@@ -181,6 +183,7 @@ interface ChatCompletionsRequestOptions {
   start: number;
   turnAdmissionLease?: AdmissionLease;
   admission?: DataPlaneAdmission;
+  onResponseComplete?: (model: string) => void;
   advisorAdmissionPolicy?: CapturedAdmissionPolicy;
   suppressProtocolTrace?: boolean;
   /** Turn classification from the original native HTTP request before Chat translation. */
@@ -305,7 +308,9 @@ async function handleChatCompletionsWithBudget(
   // Why the native Chat lane was not taken; stays `unknown-model` when routing threw.
   let nativeDecline: ProtocolReasonCode | undefined = "unknown-model";
   try {
-    const route = routeModel(config, chatBody.model as string, evidenceFromBody(chatBody));
+    const sessionLane = getOrAllocateRequestSessionLane(req);
+    const principal = contextPrincipalIdOf(logIds?.admission);
+    const route = routeModel(config, chatBody.model as string, evidenceFromBody(chatBody), { principal, placementPrincipal: principal, sessionLane });
     // Preserve the routed destination for Go recognition, then settle the wire before
     // deriving protocol-scoped affinity. Recognition must not inspect the flipped adapter.
     const routedProvider = route.provider;
@@ -329,12 +334,34 @@ async function handleChatCompletionsWithBudget(
     if (!route.combo && route.routeKind !== "policy") {
       applyDroidReasoningDefault(chatBody, droidDefaultEffort, { provider: route.provider, modelId: route.modelId });
     }
+    if (route.orderedUpstreamEffort) {
+      chatBody.reasoning_effort = route.orderedUpstreamEffort;
+      if (chatBody.reasoning && typeof chatBody.reasoning === "object") {
+        (chatBody.reasoning as Record<string, unknown>).effort = route.orderedUpstreamEffort;
+      }
+    }
     logCtx.model = route.modelId;
     logCtx.providerAdapter = route.provider.adapter;
     logCtx.requestedModel = requestedModel;
     if (route.routeReason === "model-alias" || route.modelId !== requestedModel && requestedModel.includes("/")) logCtx.requestedAlias = requestedModel;
     logCtx.provider = route.providerName;
     logCtx.routeDecision = route.routeDecision;
+    if (route.orderedRoute && principal && route.routeDecision?.profile) {
+      const effort = evidenceFromBody(chatBody).reasoningEffort;
+      if (effort) {
+        logCtx.orderedPlacementKey = orderedPlacementKey(principal, route.routeDecision.profile.id, effort, sessionLane);
+        logCtx.orderedAffinityKey = orderedAffinityKey(principal, route.routeDecision.profile.id, effort, sessionLane);
+        const selected = route.routeDecision.candidates[route.routeDecision.selected.candidateIndex];
+        if (selected?.stepIndex !== undefined && selected.candidateIndex !== undefined && selected.upstreamEffort) {
+          logCtx.orderedAffinityTarget = { stepIndex: selected.stepIndex, candidateIndex: selected.candidateIndex, provider: selected.provider, model: selected.model, upstreamEffort: selected.upstreamEffort };
+          const previous = logIds?.onResponseComplete;
+          if (logIds) logIds.onResponseComplete = model => {
+            if (logCtx.orderedAffinityKey && logCtx.orderedAffinityTarget) rememberOrderedAffinity(logCtx.orderedAffinityKey, logCtx.orderedAffinityTarget);
+            previous?.(model);
+          };
+        }
+      }
+    }
     settledRoute = route;
     routeMayChangeCredentialDomain = route.combo !== undefined || route.routeKind === "policy"
       || route.credentialDomainRewrite === true;
@@ -682,6 +709,7 @@ async function handleChatCompletionsWithBudget(
     // header — so the fact is detected here and carried as an option flag.
     ...(visionDescribeTerminal ? { visionDescribeTerminal: true } : {}),
     ...(advisorInternal ? { advisorInternal: true } : {}),
+    ...(logIds?.onResponseComplete ? { onResponseComplete: logIds.onResponseComplete } : {}),
     ...(sidecarRegistration ? { internalSidecarCall: true } : {}),
     ...(advisorSessionIdentity ? { advisorSessionIdentity } : {}),
     ...(inheritedAdmissionScope ? { admissionScope: inheritedAdmissionScope } : {}),

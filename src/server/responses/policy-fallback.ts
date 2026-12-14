@@ -8,6 +8,9 @@ import { restoreLocalFailureState, takeLocalFailureState, type LocalFailureState
 import { linkRequestSessionLane } from "../request-log-conversation";
 import type { OcxConfig } from "../../types";
 import type { RouteCandidateTrace, RouteDecisionTraceV1 } from "../../routing/trace";
+import { forgetOrderedAffinity, rememberOrderedAffinity } from "../../routing/session-affinity";
+import { orderedCandidateKey } from "../../routing/ordered-route";
+import { rankCandidatesByHrw } from "../../routing/replica-placement";
 import { handleResponses as handleResponsesCore } from "./core";
 import { requestPacingOverloadResponse } from "./pacing-overload";
 import { captureExplicitOpenAiCallerAuth } from "../../providers/openai-sidecar";
@@ -30,6 +33,22 @@ export interface PolicyFallbackDeps {
 
 function candidateKey(candidate: Pick<RouteCandidateTrace, "provider" | "model">): string {
   return `${candidate.provider}\u0000${candidate.model}`;
+}
+
+function orderedKey(candidate: RouteCandidateTrace): string {
+  return candidate.stepIndex !== undefined && candidate.candidateIndex !== undefined
+    ? orderedCandidateKey(candidate as RouteCandidateTrace & { stepIndex: number; candidateIndex: number })
+    : candidateKey(candidate);
+}
+
+function orderedFallbackCandidates(trace: RouteDecisionTraceV1, tried: ReadonlySet<string>, placementKey?: string): RouteCandidateTrace[] {
+  const ordered = trace.candidates.filter(candidate => candidate.stepIndex !== undefined && candidate.candidateIndex !== undefined);
+  for (const stepIndex of [...new Set(ordered.map(candidate => candidate.stepIndex!))].sort((a, b) => a - b)) {
+    const remaining = ordered.filter(candidate => candidate.stepIndex === stepIndex && candidate.eligible
+      && candidate.exclusions.length === 0 && !tried.has(orderedKey(candidate)));
+    if (remaining.length) return placementKey ? rankCandidatesByHrw(placementKey, remaining) : remaining;
+  }
+  return [];
 }
 
 /**
@@ -94,7 +113,7 @@ export function rankPolicyFallbackCandidates(
 function requestWithCandidate(
   req: Request,
   rawBody: Record<string, unknown>,
-  candidate: Pick<RouteCandidateTrace, "provider" | "model">,
+  candidate: Pick<RouteCandidateTrace, "provider" | "model" | "upstreamEffort">,
 ): Request {
   const headers = new Headers(req.headers);
   // The next candidate owns a different physical credential domain. Typed
@@ -104,10 +123,15 @@ function requestWithCandidate(
   headers.delete("content-encoding");
   headers.delete("content-length");
   headers.set("content-type", "application/json");
+  const retryBody = { ...rawBody, model: `${candidate.provider}/${candidate.model}` } as Record<string, unknown>;
+  if (candidate.upstreamEffort && retryBody.reasoning && typeof retryBody.reasoning === "object") {
+    retryBody.reasoning = { ...(retryBody.reasoning as Record<string, unknown>), effort: candidate.upstreamEffort };
+  }
+  if (candidate.upstreamEffort && typeof retryBody.reasoning_effort === "string") retryBody.reasoning_effort = candidate.upstreamEffort;
   const retryRequest = new Request(req.url, {
     method: req.method,
     headers,
-    body: JSON.stringify({ ...rawBody, model: `${candidate.provider}/${candidate.model}` }),
+    body: JSON.stringify(retryBody),
     signal: req.signal,
   });
   // A sessionless request keeps the lane it was already allocated. Without this the second
@@ -260,12 +284,15 @@ export async function handleResponsesWithPolicyFallback(
   const initialRequestedModel = logCtx.requestedModel;
   if (!rawBody || !isPolicyDecision(initialTrace)) return response;
 
+  const hasOrderedCandidates = initialTrace.candidates.some(candidate => candidate.stepIndex !== undefined && candidate.candidateIndex !== undefined);
+  const orderedPlacementKey = logCtx.orderedPlacementKey;
+  const initialCandidate = initialTrace.candidates[initialTrace.selected.candidateIndex];
   const tried = new Set<string>([
-    candidateKey({ provider: initialTrace.selected.provider, model: initialTrace.selected.model }),
+    hasOrderedCandidates && initialCandidate ? orderedKey(initialCandidate) : candidateKey({ provider: initialTrace.selected.provider, model: initialTrace.selected.model }),
   ]);
   const selectedCandidate = initialTrace.selected.candidateIndex === undefined ? undefined
     : initialTrace.candidates[initialTrace.selected.candidateIndex];
-  if (selectedCandidate) tried.add(candidateKey(selectedCandidate));
+  if (selectedCandidate) tried.add(hasOrderedCandidates ? orderedKey(selectedCandidate) : candidateKey(selectedCandidate));
   // Redirect eligibility needs the full evaluation membership, not the bounded trace list.
   const policyEligibility: ReadonlySet<string> = policyScope.eligibility ?? logCtx.policyEligibility
     ?? new Set(initialTrace.candidates
@@ -282,8 +309,8 @@ export async function handleResponsesWithPolicyFallback(
 
   while (!storedPool401ReplayDispatched && await shouldHopPolicyCandidate(response, req.signal)) {
     if (req.signal.aborted) return response;
-    const next = rankPolicyFallbackCandidates(initialTrace, tried)
-      .find(candidate => staysWithinPolicyAfterRedirect(config, policyEligibility, candidate, policyScope.triedDestinations));
+    const candidates = hasOrderedCandidates ? orderedFallbackCandidates(initialTrace, tried, orderedPlacementKey) : rankPolicyFallbackCandidates(initialTrace, tried);
+    const next = candidates.find(candidate => staysWithinPolicyAfterRedirect(config, policyEligibility, candidate, policyScope.triedDestinations));
     if (!next) {
       if (!toolChoiceRefusalsOnly) return response;
       try { await response.body?.cancel(); } catch { /* the terminal diagnostic replaces this body */ }
@@ -307,7 +334,13 @@ export async function handleResponsesWithPolicyFallback(
       try { await response.body?.cancel(); } catch { /* the refusal replaces this body */ }
       return hop.response;
     }
-    tried.add(candidateKey(next));
+    tried.add(hasOrderedCandidates ? orderedKey(next) : candidateKey(next));
+    if (hasOrderedCandidates && logCtx.orderedAffinityKey) {
+      forgetOrderedAffinity(logCtx.orderedAffinityKey);
+      if (next.stepIndex !== undefined && next.candidateIndex !== undefined && next.upstreamEffort) {
+        logCtx.orderedAffinityTarget = { stepIndex: next.stepIndex, candidateIndex: next.candidateIndex, provider: next.provider, model: next.model, upstreamEffort: next.upstreamEffort };
+      }
+    }
 
     // Retain the failed response's log owner until a candidate actually replaces it. This is
     // deliberately shallow: completed attempts and the live spend tracker keep their identity.
@@ -340,6 +373,7 @@ export async function handleResponsesWithPolicyFallback(
           restoreLocalFailureState(logCtx, failureLocal);
         } else {
           // Dispatched: only a candidate that was not locally skipped counts as a taken hop.
+          if (nextResponse.status < 400 && logCtx.orderedAffinityKey && logCtx.orderedAffinityTarget) rememberOrderedAffinity(logCtx.orderedAffinityKey, logCtx.orderedAffinityTarget);
           try { await response.body?.cancel(); } catch { /* the dispatched candidate replaces the retained failure */ }
           hop.commit();
           response = nextResponse;
