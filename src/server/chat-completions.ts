@@ -435,7 +435,7 @@ async function handleChatCompletionsWithBudget(
       const clientModel = clientFacingModelLabel(requestedModel);
       projectLocalModelRefusalLog(logCtx, clientModel);
       if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 404, { closeReason: "non_stream" });
-      return chatCompletionsErrorResponse(404, routingPolicyRefusalMessage("unavailable", clientModel), "invalid_request_error", "model_not_found");
+      return ownedChatErrorResponse(404, routingPolicyRefusalMessage("unavailable", clientModel), "invalid_request_error", "model_not_found", undefined, true);
     }
     /* unknown model: let handleResponses shape the 404 */
   }
