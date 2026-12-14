@@ -73,10 +73,16 @@ export function createRoutingRuntime(startupConfig: OcxConfig) {
   return { current: () => current, capture: () => createTurnRoutingContext(startupConfig, current), replace: (next: RoutingRuntimeSnapshot) => { current = next; } };
 }
 const configRuntimes = new WeakMap<OcxConfig, ReturnType<typeof createRoutingRuntime>>();
-export function routingRuntimeSnapshotForConfig(config: OcxConfig): RoutingRuntimeSnapshot {
-  let runtime = configRuntimes.get(config);
-  if (!runtime) { runtime = createRoutingRuntime(config); configRuntimes.set(config, runtime); }
-  return runtime.current();
+/** Install an already validated runtime at a composition/publication boundary. */
+export function installRoutingRuntimeForConfig(config: OcxConfig, runtime: ReturnType<typeof createRoutingRuntime>): void {
+  configRuntimes.set(config, runtime);
+}
+/** Return only an installed snapshot; requests never compile or validate configuration. */
+export function routingTurnContextForConfig(config: OcxConfig): TurnRoutingContext | undefined {
+  return configRuntimes.get(config)?.capture();
+}
+export function routingRuntimeSnapshotForConfig(config: OcxConfig): RoutingRuntimeSnapshot | undefined {
+  return configRuntimes.get(config)?.current();
 }
 export function replaceRoutingRuntimeSnapshotForConfig(config: OcxConfig): RoutingRuntimeSnapshot {
   const next = buildRoutingRuntimeSnapshot(config);

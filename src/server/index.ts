@@ -82,7 +82,7 @@ import { providerCodexAccountMode } from "../providers/registry";
 import type { StorageCleanupPolicy } from "../types";
 import { MAIN_CODEX_ACCOUNT_ID } from "../codex/main-account";
 import { applyRoutingPreset } from "../routing/presets";
-import { buildRoutingRuntimeSnapshot } from "../routing/runtime-snapshot";
+import { createRoutingRuntime, installRoutingRuntimeForConfig } from "../routing/runtime-snapshot";
 export {
   clearThreadAccountMap,
   formatCodexProviderForLog,
@@ -236,7 +236,8 @@ function startServerWithSpendLedgerOwner(port: number | undefined, deps: StartSe
   reconcileOAuthProviders(startupConfig);
   const migratedConfig = migrateStartupZaiResponses(migrateStartupXaiResponses(startupConfig));
   const config = migratedConfig;
-  if (config.routingPreset) buildRoutingRuntimeSnapshot({ ...config, routingProfiles: { ...config.routingProfiles } });
+  const routingRuntime = createRoutingRuntime(config);
+  installRoutingRuntimeForConfig(config, routingRuntime);
   warnPlaintextV2AgentMessagesStartup(config);
   warnAgentTaskRecoveryStartup(config);
   setLiveStateStoreConfig(config);

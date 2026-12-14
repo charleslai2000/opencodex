@@ -51,7 +51,7 @@ import {
   type TraceCandidateInput,
 } from "./routing/trace";
 import { getRoutingProfile, resolvePolicyProfileId, policyModelId, POLICY_NAMESPACE, type NormalizedRoutingProfile } from "./routing/profile";
-import { routingRuntimeSnapshotForConfig } from "./routing/runtime-snapshot";
+import { routingTurnContextForConfig } from "./routing/runtime-snapshot";
 import { evaluatePolicyProfile, type PolicyRequestEvidence } from "./routing/evaluator";
 import { orderedPlacementKey, selectOrderedRouteCandidate, type OrderedRoutePlan } from "./routing/ordered-route";
 import { rankCandidatesByHrw } from "./routing/replica-placement";
@@ -528,15 +528,11 @@ function routeModelInternal(
   // recursive targets skip policy resolution entirely (bypassCombos) so an
   // alias matching a selected candidate can never recurse. Missing reserved
   // policy selectors fail before ordinary provider/default resolution.
-  // Runtime routing is not a configuration-publication boundary: a provider may
-  // be disabled after a valid profile was loaded. Preserve the source evaluator's
-  // unavailable-candidate path rather than surfacing snapshot validation errors.
-  let runtimeSnapshot: ReturnType<typeof routingRuntimeSnapshotForConfig> | undefined;
-  if (!bypassCombos) {
-    try { runtimeSnapshot = routingRuntimeSnapshotForConfig(config); }
-    catch { runtimeSnapshot = undefined; }
-  }
-  const routingConfig = runtimeSnapshot ? { ...config, routingProfiles: { ...runtimeSnapshot.routingProfiles } } : config;
+  // Requests consume only an already-published runtime snapshot. Direct native
+  // callers without one keep their input config; they never compile/validate it.
+  const turnContext = !bypassCombos ? routingTurnContextForConfig(config) : undefined;
+  const runtimeSnapshot = turnContext?.snapshot;
+  const routingConfig = turnContext?.config ?? config;
   const policyId = !bypassCombos ? resolvePolicyProfileId(routingConfig, modelId) : null;
   const profile = policyId ? getRoutingProfile(routingConfig, policyId) : undefined;
   if (!bypassCombos && !profile && (policyId !== null || modelId.startsWith(`${POLICY_NAMESPACE}/`))) {
@@ -544,16 +540,9 @@ function routeModelInternal(
   }
 
   if (profile && policyId) {
-    const activeSnapshot = runtimeSnapshot!;
-    const providers = { ...config.providers };
-    const projection = activeSnapshot.openrouterRoutingMetadata;
-    if (projection && providers.openrouter) providers.openrouter = {
-      ...providers.openrouter,
-      models: [...new Set([...(providers.openrouter.models ?? []), ...(projection.models ?? [])])],
-      modelReasoningEfforts: { ...(providers.openrouter.modelReasoningEfforts ?? {}), ...(projection.modelReasoningEfforts ?? {}) },
-      modelReasoningEffortMap: { ...(providers.openrouter.modelReasoningEffortMap ?? {}), ...(projection.modelReasoningEffortMap ?? {}) },
-    };
-    const routingConfig = { ...config, providers, routingPreset: activeSnapshot.routingPreset ?? undefined, routingProfiles: { ...activeSnapshot.routingProfiles } };
+    const activeSnapshot = runtimeSnapshot;
+    if (config.routingPreset && !activeSnapshot) throw new Error("routing preset runtime has not been published");
+    const routingConfig = turnContext?.config ?? config;
     const activeProfile = getRoutingProfile(routingConfig, policyId)!;
     if (activeProfile.routes) return routeOrderedProfile(routingConfig, activeProfile, policyId, policyEvidence ?? {}, affinityContext);
     if (activeProfile.candidates.length === 0) throw new NoEligiblePolicyCandidateError(policyId);
