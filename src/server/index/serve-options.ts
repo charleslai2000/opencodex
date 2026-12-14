@@ -1250,7 +1250,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           ));
         });
         const { routingRuntimeSnapshotForConfig } = await import("../../routing/runtime-snapshot");
-        const catalogConfig = { ...config, routingProfiles: { ...routingRuntimeSnapshotForConfig(config).routingProfiles } };
+        const catalogConfig = { ...config, routingProfiles: { ...(routingRuntimeSnapshotForConfig(config)?.routingProfiles ?? config.routingProfiles ?? {}) } };
         const { logicalModelCatalogRows } = await import("../../routing/presets");
         const logicalRows = logicalModelCatalogRows(catalogConfig);
         const data = [
