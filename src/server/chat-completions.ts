@@ -338,12 +338,9 @@ async function handleChatCompletionsWithBudget(
     if (!route.combo && route.routeKind !== "policy") {
       applyDroidReasoningDefault(chatBody, droidDefaultEffort, { provider: route.provider, modelId: route.modelId });
     }
-    if (route.orderedUpstreamEffort) {
-      chatBody.reasoning_effort = route.orderedUpstreamEffort;
-      if (chatBody.reasoning && typeof chatBody.reasoning === "object") {
-        (chatBody.reasoning as Record<string, unknown>).effort = route.orderedUpstreamEffort;
-      }
-    }
+    // Keep the caller's logical Effort on the Responses bridge body. Responses
+    // apply the selected candidate's upstreamEffort after ordered selection;
+    // rewriting it here would make the inner route evaluate a different rung.
     logCtx.model = route.modelId;
     logCtx.providerAdapter = route.provider.adapter;
     logCtx.requestedModel = requestedModel;
@@ -351,18 +348,18 @@ async function handleChatCompletionsWithBudget(
     logCtx.provider = route.providerName;
     logCtx.routeDecision = route.routeDecision;
     if (route.orderedRoute && principal && route.routeDecision?.profile) {
-      const effort = logicalEffort;
-      if (effort) {
-        logCtx.orderedPlacementKey = orderedPlacementKey(principal, route.routeDecision.profile.id, effort, sessionLane);
-        logCtx.orderedAffinityKey = orderedAffinityKey(principal, route.routeDecision.profile.id, effort, sessionLane);
+      if (logicalEffort) {
+        logCtx.orderedPlacementKey = orderedPlacementKey(principal, route.routeDecision.profile.id, logicalEffort, sessionLane);
+        logCtx.orderedAffinityKey = orderedAffinityKey(principal, route.routeDecision.profile.id, logicalEffort, sessionLane);
         const selected = route.routeDecision.candidates[route.routeDecision.selected.candidateIndex];
         if (selected?.stepIndex !== undefined && selected.candidateIndex !== undefined && selected.upstreamEffort) {
           logCtx.orderedAffinityTarget = { stepIndex: selected.stepIndex, candidateIndex: selected.candidateIndex, provider: selected.provider, model: selected.model, upstreamEffort: selected.upstreamEffort };
           const previous = logIds?.onResponseComplete;
           if (logIds) logIds.onResponseComplete = model => {
-            if (logCtx.orderedAffinityKey && logCtx.orderedAffinityTarget
-              && route.providerName === logCtx.orderedAffinityTarget.provider && route.modelId === logCtx.orderedAffinityTarget.model) {
-              rememberOrderedAffinityForSelection(logCtx.orderedAffinityKey, { ...logCtx.orderedAffinityTarget, model });
+            // The fallback path updates this target after a candidate is actually sent;
+            // the completion callback is invoked only for a completed terminal response.
+            if (logCtx.orderedAffinityKey && logCtx.orderedAffinityTarget) {
+              rememberOrderedAffinityForSelection(logCtx.orderedAffinityKey, logCtx.orderedAffinityTarget);
             }
             previous?.(model);
           };

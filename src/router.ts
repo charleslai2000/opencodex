@@ -95,8 +95,7 @@ function routeOrderedProfile(config: OcxConfig, profile: NormalizedRoutingProfil
     // efforts are dispatched through the provider's existing adapter mapping;
     // they are not capability claims and must not be injected into provider evidence.
     const evidenceRows = assemblePolicyCandidateEvidence(config, stepProfile, now, { routedProviderConfig })
-      .map(row => ({ ...row, effectiveReasoningEffort: step.candidates.find(candidate =>
-        candidate.provider === row.provider && candidate.model === row.model)?.upstreamEffort }));
+      .map((row, index) => ({ ...row, effectiveReasoningEffort: step.candidates[index]?.upstreamEffort }));
     const evaluation = evaluatePolicyProfile(stepConfig, policyId, evidence, evidenceRows, now);
     ranked.push(evaluation.candidates.map(row => ({ eligible: row.eligible, score: row.score })));
     evaluation.candidates.forEach((row, candidateIndex) => {
@@ -123,7 +122,7 @@ function routeOrderedProfile(config: OcxConfig, profile: NormalizedRoutingProfil
   const routed = routeModelInternal(config, `${selected.candidate.provider}/${selected.candidate.model}`, true);
   return { ...routed, routeKind: "policy", orderedRoute: true, orderedUpstreamEffort: selected.candidate.upstreamEffort,
     orderedPlan: plan, orderedEligibility, orderedSelected: selected.candidate, orderedCandidates: traces,
-    policyEligibility: new Set(traces.filter(row => row.eligible).map(row => `${row.provider}\\u0000${row.model}`)),
+    policyEligibility: new Set(traces.filter(row => row.eligible).map(row => `${row.provider}\u0000${row.model}`)),
     routeReason: trace.selected.reason, routeDecision: trace };
 }
 

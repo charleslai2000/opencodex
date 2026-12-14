@@ -810,27 +810,26 @@ export async function prepareResponsesRequest(
       }
     }
     if (routed.orderedRoute) {
+      const logicalEffort = routed.orderedPlan!.logicalEffort;
       logCtx.routeDecision = routed.routeDecision;
       policyScope.orderedPlan = routed.orderedPlan;
       policyScope.orderedEligibility = routed.orderedEligibility;
       policyScope.orderedSelected = routed.orderedSelected;
       policyScope.orderedCandidates = routed.orderedCandidates;
-      logCtx.orderedPlacementKey = placementPrincipal && routed.routeDecision?.profile && evidence.reasoningEffort
-        ? orderedPlacementKey(placementPrincipal, routed.routeDecision.profile.id, evidence.reasoningEffort, lane) : undefined;
-      logCtx.orderedAffinityKey = routed.routeDecision?.profile && evidence.reasoningEffort
-        ? orderedAffinityKey(principal, routed.routeDecision.profile.id, evidence.reasoningEffort, lane) : undefined;
+      logCtx.orderedPlacementKey = placementPrincipal && routed.routeDecision?.profile
+        ? orderedPlacementKey(placementPrincipal, routed.routeDecision.profile.id, logicalEffort, lane) : undefined;
+      logCtx.orderedAffinityKey = routed.routeDecision?.profile
+        ? orderedAffinityKey(principal, routed.routeDecision.profile.id, logicalEffort, lane) : undefined;
       const selected = routed.routeDecision?.candidates[routed.routeDecision.selected.candidateIndex];
       if (selected?.stepIndex !== undefined && selected.candidateIndex !== undefined && selected.upstreamEffort) {
         logCtx.orderedAffinityTarget = { stepIndex: selected.stepIndex, candidateIndex: selected.candidateIndex, provider: selected.provider, model: selected.model, upstreamEffort: selected.upstreamEffort };
         const previous = options.onResponseComplete;
         options.onResponseComplete = model => {
+          // Only the completed physical attempt commits affinity. The fallback runner
+          // updates the target after a candidate is actually dispatched; a client
+          // terminal model is not the logical selector and cannot be re-routed here.
           if (logCtx.orderedAffinityKey && logCtx.orderedAffinityTarget) {
-            try {
-              const served = routeModel(config, model, evidence, { placementPrincipal, sessionLane: lane });
-              if (served.providerName === logCtx.orderedAffinityTarget.provider && served.modelId === logCtx.orderedAffinityTarget.model) {
-                rememberOrderedAffinityForSelection(logCtx.orderedAffinityKey, logCtx.orderedAffinityTarget);
-              }
-            } catch { /* an unresolvable terminal model never establishes affinity */ }
+            rememberOrderedAffinityForSelection(logCtx.orderedAffinityKey, logCtx.orderedAffinityTarget);
           }
           previous?.(model);
         };

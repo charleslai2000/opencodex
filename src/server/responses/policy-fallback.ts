@@ -235,8 +235,8 @@ export async function handleResponsesWithPolicyFallback(
   let requestBodyReadNotified = false;
   let storedPool401ReplayDispatched = false;
   let rawBody: Record<string, unknown> | null = null;
-  const sharedTurnContext = routingTurnContextForConfig(config);
-  if (sharedTurnContext) policyScope.turnRoutingContext ??= sharedTurnContext;
+  policyScope.turnRoutingContext ??= options.routingTurnContext ?? routingTurnContextForConfig(config);
+  const routingConfig = policyScope.turnRoutingContext?.config ?? config;
   const coreOptions: CoreOptions = {
     ...options,
     advisorAdmissionPolicy: options.advisorAdmissionPolicy ?? captureAdmissionPolicy(config, options.admission, options.admissionScope),
@@ -269,7 +269,7 @@ export async function handleResponsesWithPolicyFallback(
         const intercept = config.shadowCallIntercept;
         const shadowRewritable = Boolean(intercept?.enabled && intercept.model)
           && isShadowSourceModel(model, intercept?.sourceModels);
-        if (resolvePolicyProfileId(config, fastRow?.baseId ?? effortRow?.baseId ?? model) === null
+        if (resolvePolicyProfileId(routingConfig, fastRow?.baseId ?? effortRow?.baseId ?? model) === null
           && !shadowRewritable) return;
         // Recovery and other core preparation may mutate the parsed body in place. Keep an
         // immutable snapshot of the original wire body so a retry cannot serialize those
