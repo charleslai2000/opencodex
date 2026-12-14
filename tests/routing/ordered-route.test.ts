@@ -4,6 +4,8 @@ import { routingProfileIssues, getRoutingProfile } from "../../src/routing/profi
 import { evaluatePolicyProfile } from "../../src/routing/evaluator";
 import { selectOrderedRouteCandidate, type OrderedRoutePlan } from "../../src/routing/ordered-route";
 import { compileRoutingPreset } from "../../src/routing/presets";
+import { buildRoutingRuntimeSnapshot, createTurnRoutingContext } from "../../src/routing/runtime-snapshot";
+import { clearPolicyAffinity, orderedPlacementKey } from "../../src/routing/session-affinity";
 import type { OcxConfig } from "../../src/types";
 
 function config(routes: OcxConfig["routingProfiles"] extends Record<string, infer P> | undefined ? P : never, overrides: Partial<OcxConfig> = {}): OcxConfig {
@@ -45,6 +47,26 @@ describe("ordered policy routes", () => {
     expect(profiles.lead?.routes?.high?.[0]?.candidates[0]).toMatchObject({ provider: "openai", model: "gpt-6-luna", upstreamEffort: "high" });
     expect(profiles.bot?.routes?.medium).toHaveLength(2);
     expect(compileRoutingPreset("openai-api").lead?.routes?.low?.[0]?.candidates[0]?.provider).toBe("openai-apikey");
+  });
+
+  test("runtime snapshot compiles preset profiles and provider metadata into an immutable turn config", () => {
+    const base = config(undefined as never, { routingProfiles: {}, routingPreset: "openai", providers: {
+      openai: { adapter: "openai-responses", models: ["gpt-6-luna", "gpt-6.1-sol"] },
+      openrouter: { adapter: "openai-chat", baseUrl: "https://openrouter.example/v1", apiKey: "k" },
+      deepseek: { adapter: "openai-chat", baseUrl: "https://deepseek.example/v1", apiKey: "k", models: ["deepseek-flash"] },
+    } } as Partial<OcxConfig>);
+    const snapshot = buildRoutingRuntimeSnapshot(base);
+    const turn = createTurnRoutingContext(base, snapshot);
+    expect(turn.config.routingProfiles?.lead?.routes?.medium?.[0]?.candidates[0]).toMatchObject({ provider: "openai", model: "gpt-6-luna" });
+    expect(turn.config.providers.openrouter?.models).toContain("@preset/lstack-ling-3-0-flash");
+    expect(snapshot.logicalCatalog.map(row => row.id)).toEqual(["lead", "bot", "worker", "expert"]);
+    expect(Object.isFrozen(snapshot.routingProfiles.lead)).toBe(true);
+  });
+
+  test("ordered affinity identity uses the same delimiter encoding as affinity lookup", () => {
+    const key = orderedPlacementKey("principal", "worker", "medium", "lane");
+    expect(key).toBe(`principal\u0000worker\u0000medium\u0000lane`);
+    clearPolicyAffinity();
   });
 
   test("a profile without requested logical effort refuses instead of silently defaulting", () => {

@@ -17,7 +17,7 @@ export function policyAffinityKey(principal: string | undefined, profileId: stri
   return principal && lane ? `${principal}\u0000${profileId}\u0000${lane}` : undefined;
 }
 export function orderedPlacementKey(principal: string, profileId: string, effort: string, lane: string): string {
-  return `${principal}\\u0000${profileId}\\u0000${effort}\\u0000${lane}`;
+  return `${principal}\u0000${profileId}\u0000${effort}\u0000${lane}`;
 }
 export function orderedAffinityKey(principal: string | undefined, profileId: string, effort: string, lane: string | undefined): string | undefined {
   return principal && lane ? `${principal}\u0000${profileId}\u0000${effort}\u0000${lane}` : undefined;
@@ -39,11 +39,16 @@ export const rememberPolicyAffinity = (key: string, target: PolicyAffinityTarget
 export const forgetPolicyAffinity = (key: string) => { policyEntries.delete(key); };
 export const lookupOrderedAffinity = (key: string, now?: number) => lookup(orderedEntries, key, now);
 export const rememberOrderedAffinity = (key: string, target: OrderedAffinityTarget, now?: number) => remember(orderedEntries, key, target, now);
+export const rememberPolicyAffinityForSelection = (key: string | undefined, target: PolicyAffinityTarget, now = Date.now()) => {
+  if (!key) return;
+  rememberPolicyAffinity(key, target, now);
+};
+export const rememberOrderedAffinityForSelection = (key: string | undefined, target: OrderedAffinityTarget, now = Date.now()) => {
+  if (!key) return;
+  rememberOrderedAffinity(key, target, now);
+};
 export const forgetOrderedAffinity = (key: string) => { orderedEntries.delete(key); };
 export function prunePolicyAffinity(now = Date.now()): void {
   for (const map of [policyEntries, orderedEntries]) for (const [key, entry] of map) if (now - entry.lastUsedAt > POLICY_AFFINITY_TTL_MS) map.delete(key);
 }
 export function clearPolicyAffinity(): void { policyEntries.clear(); orderedEntries.clear(); }
-export function rememberPolicyAffinityForSelection(key: string | undefined, target: PolicyAffinityTarget, now = Date.now()): "fallback-rebind" | "normal-selection" | undefined {
-  if (!key) return undefined; rememberPolicyAffinity(key, target, now); return "normal-selection";
-}

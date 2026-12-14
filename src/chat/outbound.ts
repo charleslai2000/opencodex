@@ -348,6 +348,7 @@ export function responsesSseToChatCompletionsSse(
     translatorBudget: TranslatorBudget; failureVerdictSink?: FailureVerdictSink; proxyErrorContext?: object;
     /** The client set `stream_options.include_usage`: a failed terminal's usage precedes its error frame. */
     includeUsage?: boolean;
+    onCompletedResponse?: (model: string) => void;
   },
 ): ReadableStream<Uint8Array> {
   const translatorBudget = opts.translatorBudget;
@@ -853,6 +854,7 @@ export function responsesSseToChatCompletionsSse(
           case "response.completed": {
             const response = isRec(data.response) ? data.response : {};
             snapshotRefusals(response);
+            if (typeof response.model === "string" && response.model.trim()) opts.onCompletedResponse?.(response.model);
             finish(sawToolUse ? "tool_calls" : "stop", response.usage);
             break;
           }

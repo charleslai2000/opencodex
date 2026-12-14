@@ -59,7 +59,7 @@ import { estimateTokens } from "../lib/token-estimate";
 import { AnthropicSecondaryInstanceUnavailableError, captureRouteStaticPolicy, NoEligiblePolicyCandidateError, UnknownRoutingPolicyError, routeModel } from "../router";
 import { MODEL_DENIED, modelDeniedResponse, ModelDeniedError, projectModelDeniedLog } from "../lib/denied-models";
 import { evidenceFromBody } from "../routing/request-evidence";
-import { orderedAffinityKey, orderedPlacementKey, rememberOrderedAffinity } from "../routing/session-affinity";
+import { orderedAffinityKey, orderedPlacementKey, rememberOrderedAffinityForSelection } from "../routing/session-affinity";
 import { resolveWireProtocolOverride } from "./adapter-resolve";
 import { resolveOpenCodeGoTransport } from "../providers/opencode-go-transport";
 import {
@@ -356,7 +356,10 @@ async function handleChatCompletionsWithBudget(
           logCtx.orderedAffinityTarget = { stepIndex: selected.stepIndex, candidateIndex: selected.candidateIndex, provider: selected.provider, model: selected.model, upstreamEffort: selected.upstreamEffort };
           const previous = logIds?.onResponseComplete;
           if (logIds) logIds.onResponseComplete = model => {
-            if (logCtx.orderedAffinityKey && logCtx.orderedAffinityTarget) rememberOrderedAffinity(logCtx.orderedAffinityKey, logCtx.orderedAffinityTarget);
+            if (logCtx.orderedAffinityKey && logCtx.orderedAffinityTarget
+              && route.providerName === logCtx.orderedAffinityTarget.provider && route.modelId === logCtx.orderedAffinityTarget.model) {
+              rememberOrderedAffinityForSelection(logCtx.orderedAffinityKey, { ...logCtx.orderedAffinityTarget, model });
+            }
             previous?.(model);
           };
         }
@@ -883,7 +886,10 @@ async function handleChatCompletionsWithBudget(
 
   if (contentType.includes("text/event-stream") && response.body) {
     const failureVerdictSink: FailureVerdictSink = {};
-    const chatSse = responsesSseToChatCompletionsSse(response.body, requestedModel, { translatorBudget, failureVerdictSink, proxyErrorContext: logCtx, includeUsage });
+    const chatSse = responsesSseToChatCompletionsSse(response.body, requestedModel, {
+      translatorBudget, failureVerdictSink, proxyErrorContext: logCtx, includeUsage,
+      onCompletedResponse: model => logIds?.onResponseComplete?.(model),
+    });
     if (stream) {
       // Stream failures surface as an error SSE frame then abort the body — never a
       // success completion that embeds `[error] ...` + clean [DONE].

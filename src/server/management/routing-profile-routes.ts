@@ -21,6 +21,7 @@ import { activateLab, labActivationRequired } from "../../lib/lab-activation";
 import { quotaEvidenceForCandidate } from "../../routing/quota";
 import { routedProviderConfig } from "../../router";
 import { deleteConfigTopLevelKey, saveConfigPreservingClaudeCode, getConfigDir } from "../../config";
+import { replaceRoutingRuntimeSnapshotForConfig } from "../../routing/runtime-snapshot";
 import { reconcileLiveStateStores } from "../../lib/state-store-registrations";
 import { isPlainRecord } from "./shared";
 import { readManagementJsonBody, rethrowManagementBodyTooLarge } from "./body";
@@ -317,6 +318,12 @@ export async function handleRoutingProfileRoutes(ctx: ManagementContext): Promis
       }
     }
     config.routingProfiles = nextProfiles;
+    if (config.routingPreset && ["lead", "bot", "worker", "expert"].includes(id)) {
+      const next = { ...config.routingProfiles };
+      delete next[id];
+      config.routingProfiles = next;
+    }
+    replaceRoutingRuntimeSnapshotForConfig(config);
     // Creating the first profile on a process started profile-less must install the
     // compatibility provider now; activation is synchronous and idempotent per configDir.
     if (labActivationRequired(config, getConfigDir())) activateLab(config, getConfigDir());
@@ -357,6 +364,7 @@ export async function handleRoutingProfileRoutes(ctx: ManagementContext): Promis
     delete nextProfiles[id];
     if (Object.keys(nextProfiles).length > 0) config.routingProfiles = nextProfiles;
     else deleteConfigTopLevelKey(config, "routingProfiles");
+    replaceRoutingRuntimeSnapshotForConfig(config);
     const saveConfigPreservingClaudeCodeSafe = deps.saveConfigPreservingClaudeCode ?? saveConfigPreservingClaudeCode;
     saveConfigPreservingClaudeCodeSafe(config);
     reconcileLiveStateStores();

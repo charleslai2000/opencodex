@@ -57,7 +57,7 @@ import {
 } from "../request-log-conversation";
 import { contextPrincipalIdOf, resolveContextPrincipal } from "../auth-cors";
 import { getOrAllocateRequestSessionLane } from "../request-log-conversation";
-import { orderedAffinityKey, orderedPlacementKey, policyAffinityKey, rememberOrderedAffinity, rememberPolicyAffinity } from "../../routing/session-affinity";
+import { orderedAffinityKey, orderedPlacementKey, policyAffinityKey, rememberOrderedAffinityForSelection, rememberPolicyAffinityForSelection } from "../../routing/session-affinity";
 import { responseTurnMembership } from "./turn-membership";
 import { resolveSkillsSnapshotScopeKey, snapshotSkillsCatalogInBody } from "./skills-snapshot";
 import {
@@ -800,8 +800,10 @@ export async function prepareResponsesRequest(
         const previous = options.onResponseComplete;
         options.onResponseComplete = model => {
           if (logCtx.policyAffinityKey && logCtx.policyAffinityTarget) {
-            const served = routeModel(config, model, evidence, { principal, placementPrincipal, sessionLane: lane });
-            if (served.providerName === logCtx.policyAffinityTarget.provider && served.modelId === logCtx.policyAffinityTarget.model) rememberPolicyAffinity(logCtx.policyAffinityKey, logCtx.policyAffinityTarget);
+            try {
+              const served = routeModel(config, model, evidence, { placementPrincipal, sessionLane: lane });
+              if (served.providerName === logCtx.policyAffinityTarget.provider && served.modelId === logCtx.policyAffinityTarget.model) rememberPolicyAffinityForSelection(logCtx.policyAffinityKey, logCtx.policyAffinityTarget);
+            } catch { /* an unresolvable terminal model never establishes affinity */ }
           }
           previous?.(model);
         };
@@ -819,10 +821,12 @@ export async function prepareResponsesRequest(
         const previous = options.onResponseComplete;
         options.onResponseComplete = model => {
           if (logCtx.orderedAffinityKey && logCtx.orderedAffinityTarget) {
-            const served = routeModel(config, model, evidence, { principal, placementPrincipal, sessionLane: lane });
-            if (served.providerName === logCtx.orderedAffinityTarget.provider && served.modelId === logCtx.orderedAffinityTarget.model) {
-              rememberOrderedAffinity(logCtx.orderedAffinityKey, logCtx.orderedAffinityTarget);
-            }
+            try {
+              const served = routeModel(config, model, evidence, { placementPrincipal, sessionLane: lane });
+              if (served.providerName === logCtx.orderedAffinityTarget.provider && served.modelId === logCtx.orderedAffinityTarget.model) {
+                rememberOrderedAffinityForSelection(logCtx.orderedAffinityKey, logCtx.orderedAffinityTarget);
+              }
+            } catch { /* an unresolvable terminal model never establishes affinity */ }
           }
           previous?.(model);
         };

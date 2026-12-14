@@ -81,6 +81,8 @@ import { isCanonicalOpenAiForwardProvider, OPENAI_CODEX_PROVIDER_ID } from "../p
 import { providerCodexAccountMode } from "../providers/registry";
 import type { StorageCleanupPolicy } from "../types";
 import { MAIN_CODEX_ACCOUNT_ID } from "../codex/main-account";
+import { applyRoutingPreset } from "../routing/presets";
+import { buildRoutingRuntimeSnapshot } from "../routing/runtime-snapshot";
 export {
   clearThreadAccountMap,
   formatCodexProviderForLog,
@@ -232,7 +234,9 @@ function startServerWithSpendLedgerOwner(port: number | undefined, deps: StartSe
   // Reconcile disk-backed presets first: it replaces provider rows and must not undo
   // an in-memory wire upgrade when that upgrade's persistence is temporarily unavailable.
   reconcileOAuthProviders(startupConfig);
-  const config = migrateStartupZaiResponses(migrateStartupXaiResponses(startupConfig));
+  const migratedConfig = migrateStartupZaiResponses(migrateStartupXaiResponses(startupConfig));
+  const config = migratedConfig;
+  if (config.routingPreset) buildRoutingRuntimeSnapshot({ ...config, routingProfiles: { ...config.routingProfiles } });
   warnPlaintextV2AgentMessagesStartup(config);
   warnAgentTaskRecoveryStartup(config);
   setLiveStateStoreConfig(config);

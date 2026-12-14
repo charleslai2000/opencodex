@@ -81,7 +81,7 @@
     },
     "routing": {
       "match": [
-        "^(?:cl01|destination|fastwire|policy|router|router\\.test\\.ts|subagent(?!-model-force-api))-"
+        "^(?:cl01|destination|fastwire|policy|router|router\\.test\\.ts|ordered-route|subagent(?!-model-force-api))-"
       ]
     },
     "gui": {

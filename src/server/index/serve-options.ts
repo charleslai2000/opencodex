@@ -1249,11 +1249,13 @@ export function createServeOptions(ctx: ServeOptionsContext) {
             effortRowKnownIds,
           ));
         });
+        const { routingRuntimeSnapshotForConfig } = await import("../../routing/runtime-snapshot");
+        const catalogConfig = { ...config, routingProfiles: { ...routingRuntimeSnapshotForConfig(config).routingProfiles } };
         const { logicalModelCatalogRows } = await import("../../routing/presets");
-        const logicalRows = logicalModelCatalogRows(config);
+        const logicalRows = logicalModelCatalogRows(catalogConfig);
         const data = [
           ...logicalRows.filter(row => {
-            const routes = config.routingProfiles?.[row.id]?.routes;
+            const routes = catalogConfig.routingProfiles?.[row.id]?.routes;
             const targets = Object.values(routes ?? {}).flatMap(steps => steps.flatMap(step => step.candidates));
             return targets.length > 0 && targets.every(target => listAllows(target.provider, target.model));
           }),

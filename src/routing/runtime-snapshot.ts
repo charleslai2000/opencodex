@@ -36,7 +36,7 @@ export function buildRoutingRuntimeSnapshot(config: OcxConfig): RoutingRuntimeSn
   const compiled = preset ? applyRoutingPreset(config, preset) : config;
   const profiles = structuredClone(compiled.routingProfiles ?? {});
   for (const [id, raw] of Object.entries(profiles)) {
-    const issues = routingProfileIssues(id, raw, { ...config, routingProfiles: profiles });
+    const issues = routingProfileIssues(id, raw, { ...compiled, routingProfiles: profiles });
     if (issues.length) throw new Error(`Invalid routing profile ${id}: ${issues[0]!.message}`);
   }
   const openrouter = compiled.providers.openrouter;
@@ -58,7 +58,12 @@ export function buildRoutingRuntimeSnapshotFromRaw(raw: unknown, startupConfig: 
   if (profiles !== undefined && (!profiles || typeof profiles !== "object" || Array.isArray(profiles))) throw new Error("routingProfiles must be an object");
   const projected = structuredClone(startupConfig);
   projected.routingPreset = root.routingPreset as RoutingPresetName | undefined;
-  projected.routingProfiles = structuredClone((profiles ?? {}) as Record<string, OcxRoutingProfileConfig>);
+  const profileProjection = structuredClone((profiles ?? startupConfig.routingProfiles ?? {}) as Record<string, OcxRoutingProfileConfig>);
+  if (root.routingPreset) {
+    const presetIds = new Set(["lead", "bot", "worker", "expert"]);
+    for (const id of presetIds) delete profileProjection[id];
+  }
+  projected.routingProfiles = profileProjection;
   return buildRoutingRuntimeSnapshot(projected);
 }
 export interface TurnRoutingContext { readonly snapshot: RoutingRuntimeSnapshot; readonly config: OcxConfig; }
@@ -66,5 +71,18 @@ export function createTurnRoutingContext(startupConfig: OcxConfig, snapshot: Rou
 export function createRoutingRuntime(startupConfig: OcxConfig) {
   let current = buildRoutingRuntimeSnapshot(startupConfig);
   return { current: () => current, capture: () => createTurnRoutingContext(startupConfig, current), replace: (next: RoutingRuntimeSnapshot) => { current = next; } };
+}
+const configRuntimes = new WeakMap<OcxConfig, ReturnType<typeof createRoutingRuntime>>();
+export function routingRuntimeSnapshotForConfig(config: OcxConfig): RoutingRuntimeSnapshot {
+  let runtime = configRuntimes.get(config);
+  if (!runtime) { runtime = createRoutingRuntime(config); configRuntimes.set(config, runtime); }
+  return runtime.current();
+}
+export function replaceRoutingRuntimeSnapshotForConfig(config: OcxConfig): RoutingRuntimeSnapshot {
+  const next = buildRoutingRuntimeSnapshot(config);
+  let runtime = configRuntimes.get(config);
+  if (!runtime) { runtime = createRoutingRuntime(config); configRuntimes.set(config, runtime); }
+  runtime.replace(next);
+  return next;
 }
 export function replaceRoutingRuntimeSnapshotForTest(runtime: ReturnType<typeof createRoutingRuntime>, next: RoutingRuntimeSnapshot): void { runtime.replace(next); }

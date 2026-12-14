@@ -42,7 +42,7 @@ export function compileRoutingPreset(name: RoutingPresetName): Record<string, Oc
 }
 function applyRequiredProviderMetadata(config: OcxConfig, name: RoutingPresetName): OcxConfig {
   const required = name === "openai-api" ? ["openai-apikey", "openrouter", "deepseek"] : ["openai", "openrouter", "deepseek"];
-  for (const provider of required) if (!config.providers[provider]) throw new Error(`required provider ${provider} missing for ${name} preset`);
+  for (const provider of required) if (!config.providers[provider] || config.providers[provider]?.disabled === true) throw new Error(`required provider ${provider} missing or disabled for ${name} preset`);
   const openrouter = config.providers.openrouter!;
   return { ...config, providers: { ...config.providers, openrouter: { ...openrouter,
     models: [...new Set([...(openrouter.models ?? []), LING_MODEL])],

@@ -51,6 +51,7 @@ import {
   type TraceCandidateInput,
 } from "./routing/trace";
 import { getRoutingProfile, resolvePolicyProfileId, policyModelId, POLICY_NAMESPACE, type NormalizedRoutingProfile } from "./routing/profile";
+import { routingRuntimeSnapshotForConfig } from "./routing/runtime-snapshot";
 import { evaluatePolicyProfile, type PolicyRequestEvidence } from "./routing/evaluator";
 import { orderedPlacementKey, selectOrderedRouteCandidate, type OrderedRoutePlan } from "./routing/ordered-route";
 import { rankCandidatesByHrw } from "./routing/replica-placement";
@@ -526,33 +527,48 @@ function routeModelInternal(
   // recursive targets skip policy resolution entirely (bypassCombos) so an
   // alias matching a selected candidate can never recurse. Missing reserved
   // policy selectors fail before ordinary provider/default resolution.
-  const policyId = !bypassCombos ? resolvePolicyProfileId(config, modelId) : null;
-  const profile = policyId ? getRoutingProfile(config, policyId) : undefined;
+  const runtimeSnapshot = !bypassCombos ? routingRuntimeSnapshotForConfig(config) : undefined;
+  const routingConfig = runtimeSnapshot ? { ...config, routingProfiles: { ...runtimeSnapshot.routingProfiles } } : config;
+  const policyId = !bypassCombos ? resolvePolicyProfileId(routingConfig, modelId) : null;
+  const profile = policyId ? getRoutingProfile(routingConfig, policyId) : undefined;
   if (!bypassCombos && !profile && (policyId !== null || modelId.startsWith(`${POLICY_NAMESPACE}/`))) {
     throw new UnknownRoutingPolicyError(policyId ?? modelId.slice(POLICY_NAMESPACE.length + 1));
   }
   if (profile && policyId) {
-    if (profile.routes) return routeOrderedProfile(config, profile, policyId, policyEvidence ?? {}, affinityContext);
+    const activeSnapshot = runtimeSnapshot!;
+    const providers = { ...config.providers };
+    const projection = activeSnapshot.openrouterRoutingMetadata;
+    if (projection && providers.openrouter) providers.openrouter = {
+      ...providers.openrouter,
+      models: [...new Set([...(providers.openrouter.models ?? []), ...(projection.models ?? [])])],
+      modelReasoningEfforts: { ...(providers.openrouter.modelReasoningEfforts ?? {}), ...(projection.modelReasoningEfforts ?? {}) },
+      modelReasoningEffortMap: { ...(providers.openrouter.modelReasoningEffortMap ?? {}), ...(projection.modelReasoningEffortMap ?? {}) },
+    };
+    const routingConfig = { ...config, providers, routingPreset: activeSnapshot.routingPreset ?? undefined, routingProfiles: { ...activeSnapshot.routingProfiles } };
+    const activeProfile = getRoutingProfile(routingConfig, policyId)!;
+    if (activeProfile.routes) return routeOrderedProfile(routingConfig, activeProfile, policyId, policyEvidence ?? {}, affinityContext);
     // One clock read per decision keeps candidate evidence, exclusions, and
     // scores mutually consistent and reproducible.
     const now = Date.now();
-    const candidateEvidence = assemblePolicyCandidateEvidence(config, profile, now, {
+    const candidateEvidence = assemblePolicyCandidateEvidence(routingConfig, activeProfile, now, {
       routedProviderConfig,
     });
     const affinityKey = policyAffinityKey(affinityContext?.principal, policyId, affinityContext?.sessionLane);
     const bound = affinityKey ? lookupPolicyAffinity(affinityKey, now) : undefined;
-    const evaluation = evaluatePolicyProfile(config, policyId, policyEvidence ?? {}, candidateEvidence, now, bound);
+    const evaluation = evaluatePolicyProfile(routingConfig, policyId, policyEvidence ?? {}, candidateEvidence, now, bound);
+    if (bound && affinityKey) forgetPolicyAffinity(affinityKey);
     if (evaluation.selectedIndex === null) {
       throw new NoEligiblePolicyCandidateError(policyId, evaluation.trace);
     }
     const selected = evaluation.candidates[evaluation.selectedIndex]!;
     const concrete = `${selected.provider}/${selected.model}`;
-    const routed = routeModelInternal(config, concrete, true, undefined, false, preview, redirectState);
+    const routed = routeModelInternal(routingConfig, concrete, true, undefined, false, preview, redirectState);
     if (routed.routeReason === "blocked-model-redirect" && !evaluation.candidates.some(candidate =>
       candidate.provider === routed.providerName && candidate.model === routed.modelId && candidate.eligible
     )) {
       throw new NoEligiblePolicyCandidateError(policyId, evaluation.trace);
     }
+    if (bound && affinityKey && selected.provider === bound.provider && selected.model === bound.model) rememberPolicyAffinity(affinityKey, bound, now);
     return {
       ...routed,
       routeKind: "policy" as const,
