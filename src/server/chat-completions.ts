@@ -312,7 +312,9 @@ async function handleChatCompletionsWithBudget(
     const sessionLane = getOrAllocateRequestSessionLane(req);
     const principal = contextPrincipalIdOf(logIds?.admission);
     requestRoutingTurnContext = (await import("../routing/runtime-snapshot")).routingTurnContextForConfig(config);
-    const route = routeModel(config, chatBody.model as string, evidenceFromBody(chatBody), { principal, placementPrincipal: principal, sessionLane }, requestRoutingTurnContext);
+    const requestEvidence = evidenceFromBody(chatBody);
+    const logicalEffort = requestEvidence.reasoningEffort;
+    const route = routeModel(config, chatBody.model as string, requestEvidence, { principal, placementPrincipal: principal, sessionLane }, requestRoutingTurnContext);
     // Preserve the routed destination for Go recognition, then settle the wire before
     // deriving protocol-scoped affinity. Recognition must not inspect the flipped adapter.
     const routedProvider = route.provider;
@@ -349,7 +351,7 @@ async function handleChatCompletionsWithBudget(
     logCtx.provider = route.providerName;
     logCtx.routeDecision = route.routeDecision;
     if (route.orderedRoute && principal && route.routeDecision?.profile) {
-      const effort = evidenceFromBody(chatBody).reasoningEffort;
+      const effort = logicalEffort;
       if (effort) {
         logCtx.orderedPlacementKey = orderedPlacementKey(principal, route.routeDecision.profile.id, effort, sessionLane);
         logCtx.orderedAffinityKey = orderedAffinityKey(principal, route.routeDecision.profile.id, effort, sessionLane);

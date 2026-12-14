@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { loadConfig, saveConfig } from "../../src/config";
 import { startServer } from "../../src/server";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
+import { createRoutingRuntime, installRoutingRuntimeForConfig } from "../../src/routing/runtime-snapshot";
+import { applyRoutingPreset } from "../../src/routing/presets";
 import { clearPolicyAffinity, orderedAffinityKey, lookupOrderedAffinity, policyAffinityKey, lookupPolicyAffinity } from "../../src/routing/session-affinity";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { createServerTracker } from "../helpers/leftover-servers";
@@ -37,16 +39,15 @@ function upstream(options: { status?: number; delay?: boolean; failFirst?: numbe
 describe("Policy runtime real Handler integration", () => {
   test("OpenAI preset bot/medium falls back from OpenRouter to DeepSeek and stays sticky", async () => {
     const mock = upstream({ failFirst: 1 });
-    const cfg = config(`${mock.server.url}/v1`);
-    cfg.routingPreset = "openai";
+    let cfg = config(`${mock.server.url}/v1`);
     cfg.providers.openai = { adapter: "openai-responses", authMode: "forward", baseUrl: "https://chatgpt.com/backend-api/codex", apiKey: "test", models: ["gpt-6-luna", "gpt-6.1-sol"] };
-    cfg.routingProfiles = { bot: { alias: "bot", routes: { medium: [
-      { candidates: [{ provider: "openrouter", model: "@preset/lstack-ling-3-0-flash", upstreamEffort: "medium" }] },
-      { candidates: [{ provider: "deepseek", model: "deepseek-flash", upstreamEffort: "high" }] },
-    ] }, advertisedContextWindow: 400000, advertisedMaxOutputTokens: 128000 } };
-    cfg.providers.openrouter = { adapter: "openai-chat", baseUrl: `${mock.server.url}/v1`, apiKey: "test", allowPrivateNetwork: true };
-    cfg.providers.deepseek = { adapter: "openai-chat", baseUrl: `${mock.server.url}/v1`, apiKey: "test", allowPrivateNetwork: true, models: ["deepseek-flash"] };
+    cfg.providers.openrouter = { adapter: "openai-chat", baseUrl: `${mock.server.url}/v1`, apiKey: "test", allowPrivateNetwork: true, preserveCustomDestination: true };
+    cfg.providers.deepseek = { adapter: "openai-chat", baseUrl: `${mock.server.url}/v1`, apiKey: "test", allowPrivateNetwork: true, preserveCustomDestination: true, models: ["deepseek-flash"] };
+    cfg = applyRoutingPreset(cfg, "openai");
     saveConfig(cfg);
+    const publishedConfig = loadConfig();
+    const publishedRuntime = createRoutingRuntime(publishedConfig);
+    installRoutingRuntimeForConfig(publishedConfig, publishedRuntime);
     const server = servers.startServer(0);
     try {
       const send = () => fetch(new URL("/v1/chat/completions", server.url), { method: "POST", headers: { "content-type": "application/json", "x-session-id": "preset-session" }, body: JSON.stringify({ model: "bot", reasoning_effort: "medium", messages: [{ role: "user", content: "hi" }] }) });
