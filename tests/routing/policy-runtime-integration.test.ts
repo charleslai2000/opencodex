@@ -7,10 +7,13 @@ import { handleChatCompletions } from "../../src/server/chat-completions";
 import { contextPrincipalIdOf, resolveApiAuth } from "../../src/server/auth-cors";
 import { sessionLaneIdFromRequest } from "../../src/server/request-log-conversation";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
+import { rankCandidatesByHrw } from "../../src/routing/replica-placement";
+import { handleManagementAPI } from "../../src/server/management-api";
+import { ManagementRequest } from "../helpers/management-auth";
 import type { RequestLogContext } from "../../src/server/request-log";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import { createRoutingRuntime, installRoutingRuntimeForConfig } from "../../src/routing/runtime-snapshot";
-import { clearPolicyAffinity, orderedAffinityKey, lookupOrderedAffinity, policyAffinityKey, lookupPolicyAffinity } from "../../src/routing/session-affinity";
+import { clearPolicyAffinity, orderedAffinityKey, orderedPlacementKey, lookupOrderedAffinity, policyAffinityKey, lookupPolicyAffinity } from "../../src/routing/session-affinity";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { createServerTracker } from "../helpers/leftover-servers";
@@ -103,7 +106,7 @@ function successfulWire(call: Wire): Response {
     ? responsesSuccess(call.model, call.stream === true) : chatSuccess(call.model);
 }
 
-type RequestOptions = { session?: string; signal?: AbortSignal; stream?: boolean };
+type RequestOptions = { session?: string; signal?: AbortSignal; stream?: boolean; messages?: unknown[] };
 function handlerFixture(cfg: OcxConfig, reply: (call: Wire, index: number, signal: AbortSignal) => Response | Promise<Response>) {
   // Invoke the authenticated Handler in process. No listener and no network fallback.
   // Direct execution skips startServer, so acquire the same spend-ledger ownership it takes.
@@ -125,7 +128,7 @@ function handlerFixture(cfg: OcxConfig, reply: (call: Wire, index: number, signa
   });
   const request = (model: string, effort: string, options: RequestOptions = {}) => new Request("http://localhost/v1/chat/completions", {
     method: "POST", headers: requestHeaders(options.session ?? "preset-session"),
-    body: JSON.stringify({ model, reasoning_effort: effort, stream: options.stream ?? false, messages: [{ role: "user", content: "hi" }] }),
+    body: JSON.stringify({ model, reasoning_effort: effort, stream: options.stream ?? false, messages: options.messages ?? [{ role: "user", content: "hi" }] }),
     signal: options.signal,
   });
   const admission = resolveApiAuth(request("bot", "medium"), cfg);
@@ -227,6 +230,142 @@ describe("Policy runtime real Handler integration", () => {
         url, model, stream: true, reasoning_effort: undefined, reasoning: { effort: wireEffort, summary: "auto" },
       }]);
     }
+  });
+
+  test("ordered HRW picks within one step and remembers the served candidate", async () => {
+    const cfg: OcxConfig = {
+      hostname: "fixture.invalid", port: 0, defaultProvider: "a",
+      apiKeys: [{ id: "fixture", name: "fixture", key: "fixture-client", createdAt: new Date().toISOString() }],
+      providers: {
+        a: { adapter: "openai-chat", baseUrl: "https://alpha.invalid/v1", apiKey: "fixture-alpha", models: ["alpha"], modelReasoningEfforts: { alpha: ["low", "high"] } },
+        b: { adapter: "openai-chat", baseUrl: "https://beta.invalid/v1", apiKey: "fixture-beta", models: ["beta"], modelReasoningEfforts: { beta: ["low", "high"] } },
+      },
+      routingProfiles: {
+        pair: { alias: "pair", routes: { medium: [{ candidates: [
+          { provider: "a", model: "alpha", upstreamEffort: "low" },
+          { provider: "b", model: "beta", upstreamEffort: "high" },
+        ] }] }, unknownEvidence: { capability: "allow", health: "penalize", quota: "penalize", cost: "penalize" } },
+      },
+    };
+    const { calls, send } = handlerFixture(cfg, call => successfulWire(call));
+    const candidates = [{ provider: "a", model: "alpha" }, { provider: "b", model: "beta" }];
+    const laneOf = (session: string) => sessionLaneIdFromRequest(new Headers({ "session-id": session }))!;
+    const first = await send("policy/pair", "medium", { session: "hrw-session-a" });
+    const placement = first.orderedPlacementKey!.split("\u0000");
+    expect(placement.slice(1)).toEqual(["pair", "medium", laneOf("hrw-session-a")]);
+    const placementPrincipal = placement[0]!;
+    const winner = (session: string) => rankCandidatesByHrw(orderedPlacementKey(placementPrincipal, "pair", "medium", laneOf(session)), candidates)[0]!;
+    expect(first.routeDecision?.selected).toMatchObject({ reason: "ordered-hrw", ...winner("hrw-session-a") });
+    const expected = (candidate: { provider: string; model: string }) => candidate.provider === "a"
+      ? { url: "https://alpha.invalid/v1/chat/completions", model: "alpha", stream: true, reasoning_effort: "low" }
+      : { url: "https://beta.invalid/v1/chat/completions", model: "beta", stream: true, reasoning_effort: "high" };
+    expect(calls.slice(0, 1)).toEqual([expected(winner("hrw-session-a"))]);
+    let sessionB = "";
+    for (let index = 0; index < 128; index++) {
+      const candidate = `hrw-session-${index}`;
+      if (winner(candidate).provider !== winner("hrw-session-a").provider) { sessionB = candidate; break; }
+    }
+    expect(sessionB).not.toBe("");
+    expect(winner("hrw-session-a").provider).not.toBe(winner(sessionB).provider);
+    const repeat = await send("policy/pair", "medium", { session: "hrw-session-a" });
+    expect(repeat.routeDecision?.selected).toMatchObject({ reason: "affinity-hit", ...winner("hrw-session-a") });
+    expect(calls.slice(1, 2)).toEqual([expected(winner("hrw-session-a"))]);
+    const logB = await send("policy/pair", "medium", { session: sessionB });
+    expect(logB.routeDecision?.selected).toMatchObject({ reason: "ordered-hrw", ...winner(sessionB) });
+    expect(calls.slice(2, 3)).toEqual([expected(winner(sessionB))]);
+    expect(calls).toHaveLength(3);
+  });
+
+  test("ordered admission excludes a candidate whose real capability cannot accept the request", async () => {
+    const cfg: OcxConfig = {
+      hostname: "fixture.invalid", port: 0, defaultProvider: "a",
+      apiKeys: [{ id: "fixture", name: "fixture", key: "fixture-client", createdAt: new Date().toISOString() }],
+      providers: {
+        a: { adapter: "openai-chat", baseUrl: "https://alpha.invalid/v1", apiKey: "fixture-alpha", models: ["alpha"], modelInputModalities: { alpha: ["text"] } },
+        b: { adapter: "openai-chat", baseUrl: "https://beta.invalid/v1", apiKey: "fixture-beta", models: ["beta"], modelCapabilities: { beta: { inputModalities: ["text", "image"] } } },
+      },
+      routingProfiles: {
+        vision: { alias: "vision", routes: { medium: [{ candidates: [
+          { provider: "a", model: "alpha", upstreamEffort: "low" },
+          { provider: "b", model: "beta", upstreamEffort: "high" },
+        ] }] }, unknownEvidence: { capability: "allow", health: "penalize", quota: "penalize", cost: "penalize" } },
+      },
+    };
+    const { calls, send } = handlerFixture(cfg, call => successfulWire(call));
+    const log = await send("policy/vision", "medium", {
+      session: "vision-session",
+      messages: [{ role: "user", content: [
+        { type: "text", text: "describe" },
+        { type: "image_url", image_url: { url: "data:image/png;base64,AA==" } },
+      ] }],
+    });
+    expect(log.routeDecision?.selected).toMatchObject({ provider: "b", model: "beta", reason: "ordered-hrw" });
+    const excluded = log.routeDecision?.candidates[0];
+    const admitted = log.routeDecision?.candidates[1];
+    expect(excluded).toMatchObject({ provider: "a", model: "alpha", eligible: false, capability: { image: false } });
+    expect(excluded?.exclusions).toContainEqual({ code: "capability-unsatisfied", detail: "request-image-input" });
+    expect(admitted).toMatchObject({ provider: "b", model: "beta", eligible: true, capability: { image: true } });
+    expect(admitted?.exclusions.some(exclusion => exclusion.code === "capability-unsatisfied")).toBe(false);
+    expect(calls).toEqual([{ url: "https://beta.invalid/v1/chat/completions", model: "beta", stream: true, reasoning_effort: "high" }]);
+  });
+
+  test("a failing sticky candidate rebinds to the fallback that actually completed", async () => {
+    const { calls, send, key } = presetFixture("openai", (call, index) => [1, 3].includes(index)
+      ? Response.json({ error: { type: "server_error", code: "service_unavailable", message: "temporarily unavailable" } }, { status: 503 })
+      : successfulWire(call));
+    await send();
+    expect(lookupOrderedAffinity(key("medium"))).toMatchObject({ provider: "deepseek", model: "deepseek-flash", upstreamEffort: "high" });
+    const rebound = await send();
+    expect(rebound.attempts?.map(attempt => [attempt.provider, attempt.status, attempt.sendCount])).toEqual([
+      ["deepseek", 503, 1], ["openrouter", 200, 1],
+    ]);
+    expect(lookupOrderedAffinity(key("medium"))).toMatchObject({ provider: "openrouter", model: openRouterAccountPresetWireModel, upstreamEffort: "medium", stepIndex: 0 });
+    const sticky = await send();
+    expect(sticky.routeDecision?.selected).toMatchObject({ reason: "affinity-hit", provider: "openrouter", model: openRouterAccountPresetWireModel });
+    expect(calls.slice(4)).toEqual([{ url: openRouterUrl, model: openRouterAccountPresetWireModel, stream: true, reasoning_effort: "medium" }]);
+    expect(calls).toHaveLength(5);
+  });
+
+  test("management updates replace the serving ordered route and invalid publications leave it active", async () => {
+    const cfg: OcxConfig = {
+      hostname: "fixture.invalid", port: 0, defaultProvider: "a",
+      apiKeys: [{ id: "fixture", name: "fixture", key: "fixture-client", createdAt: new Date().toISOString() }],
+      providers: {
+        a: { adapter: "openai-chat", baseUrl: "https://alpha.invalid/v1", apiKey: "fixture-alpha", models: ["alpha"] },
+        b: { adapter: "openai-chat", baseUrl: "https://beta.invalid/v1", apiKey: "fixture-beta", models: ["beta"] },
+      },
+      routingProfiles: { fast: { alias: "fast", candidates: [{ provider: "a", model: "alpha" }] } },
+    };
+    const { calls, send } = handlerFixture(cfg, call => successfulWire(call));
+    const deps = {
+      saveConfigPreservingClaudeCode: () => {},
+      createManagementConvergeCodex: () => async () => ({
+        kind: "catalog-only" as const,
+        catalogRefresh: { status: "committed" as const, changed: false, degraded: false, notices: [] },
+      }),
+    };
+    await send("policy/fast", "medium", { session: "management-initial" });
+    expect(calls.slice(0, 1)).toEqual([{ url: "https://alpha.invalid/v1/chat/completions", model: "alpha", stream: true, reasoning_effort: "medium" }]);
+    const update = new ManagementRequest("http://localhost/api/routing-profiles", {
+      method: "PUT", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: "fast", mode: "update", profile: { alias: "fast", candidates: [{ provider: "b", model: "beta" }] } }),
+    });
+    const updated = await handleManagementAPI(update, new URL(update.url), cfg, deps);
+    expect(updated?.status).toBe(200); await updated!.text();
+    const afterSwitch = await send("policy/fast", "medium", { session: "management-switched" });
+    expect(afterSwitch.attempts?.map(attempt => [attempt.provider, attempt.model, attempt.status])).toEqual([["b", "beta", 200]]);
+    expect(calls.slice(1, 2)).toEqual([{ url: "https://beta.invalid/v1/chat/completions", model: "beta", stream: true, reasoning_effort: "medium" }]);
+    const bad = new ManagementRequest("http://localhost/api/routing-profiles", {
+      method: "PUT", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: "fast", mode: "update", profile: { alias: "fast", candidates: [{ provider: "missing", model: "bad" }] } }),
+    });
+    const rejected = await handleManagementAPI(bad, new URL(bad.url), cfg, deps);
+    expect(rejected?.status).toBe(400);
+    expect(await rejected!.json()).toMatchObject({ error: { code: "invalid_profile" } });
+    const afterReject = await send("policy/fast", "medium", { session: "management-rejected" });
+    expect(afterReject.attempts?.map(attempt => [attempt.provider, attempt.model, attempt.status])).toEqual([["b", "beta", 200]]);
+    expect(calls.slice(2, 3)).toEqual([{ url: "https://beta.invalid/v1/chat/completions", model: "beta", stream: true, reasoning_effort: "medium" }]);
+    expect(calls).toHaveLength(3);
   });
 
   test("ordered fallback failure does not establish affinity", async () => {
